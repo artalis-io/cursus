@@ -86,7 +86,7 @@ const en: Dict = {
   'inspector.weight': 'Weight', 'inspector.pallets': 'Pallets', 'inspector.serviceTime': 'Service time',
   'inspector.travelTo': 'Travel to stop', 'inspector.noViolations': 'No hard-constraint violations',
   'inspector.markUnavailable': 'Mark {ref} unavailable',
-  'inspector.stopN': 'stop {n}', 'inspector.tripN': 'trip {n}', 'inspector.minN': '{n} min',
+  'inspector.stopN': 'stop {n}', 'inspector.tripN': 'trip {n}', 'inspector.minN': '{n} min', 'inspector.sharedDropMin': '{n} min (shared drop)',
   'inspector.loadNote': 'Aggregate scalar capacity (weight & pallet count). Physical 3L loading feasibility — pallet positions, stackability, unloading access — has not been checked; no loading checker is wired.',
 
   'compare.title': 'Plan comparison — {label}', 'compare.comparing': 'Comparing…',
@@ -313,7 +313,7 @@ const hu: Dict = {
   'inspector.weight': 'Súly', 'inspector.pallets': 'Raklap', 'inspector.serviceTime': 'Kiszolgálási idő',
   'inspector.travelTo': 'Utazás a megállóig', 'inspector.noViolations': 'Nincs kemény feltétel megsértve',
   'inspector.markUnavailable': '{ref} kivonása',
-  'inspector.stopN': '{n}. megálló', 'inspector.tripN': '{n}. forduló', 'inspector.minN': '{n} perc',
+  'inspector.stopN': '{n}. megálló', 'inspector.tripN': '{n}. forduló', 'inspector.minN': '{n} perc', 'inspector.sharedDropMin': '{n} perc (közös lerakás)',
   'inspector.loadNote': 'Csak összesített skaláris kapacitás (súly és raklapszám). A fizikai 3L rakodhatóság — raklappozíciók, torlaszolhatóság, lerakodási hozzáférés — nincs ellenőrizve; nincs rakodásellenőrző bekötve.',
 
   'compare.title': 'Terv-összehasonlítás — {label}', 'compare.comparing': 'Összehasonlítás…',

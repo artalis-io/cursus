@@ -2,7 +2,7 @@ import type { PlanStop, PlanTrip, SurgeRequest } from '../types.js';
 import type { LoadedDay, VehicleInfo } from '../data/dataset.js';
 import { vehicleInfoFor } from '../data/dataset.js';
 import { metersToKm } from '../units.js';
-import { makeLeg, waitSec, lateSec } from './schedule.js';
+import { makeLeg, waitSec, lateSec, replayTrip } from './schedule.js';
 import { loadTariff, tripCost, type Tariff } from '../cost.js';
 
 /* Re-evaluate one vehicle trip for a proposed stop order WITHOUT re-solving.
@@ -40,25 +40,25 @@ export function evaluateTrip(inp: EvaluateTripInput): PlanTrip {
   const veh = request.vehicles.find((v) => v.id === inp.vehicleId);
   const vinfo = vehicleInfoFor(veh?.ref ?? '', inp.vehicleInfo);
 
-  let prevLoc = depotLoc;
-  let t = inp.startSec;
-  let meters = 0, loadKg = 0, loadPallets = 0;
+  // Same rule as the plan checker (plan/schedule.ts): windows bound the
+  // unloading start and a shared drop is unloaded once. Unknown order numbers
+  // stay in the list as zero-time placeholders, as before.
+  const tasks = inp.orderNos.map((orderNo) => taskByRef.get(orderNo));
+  const known = tasks.filter((t): t is NonNullable<typeof t> => t !== undefined);
+  const replay = replayTrip(leg, depotLoc, inp.startSec, known);
+  let k = 0, loadKg = 0, loadPallets = 0, lastDeparture = inp.startSec;
   const stops: PlanStop[] = inp.orderNos.map((orderNo, i) => {
-    const task = taskByRef.get(orderNo);
+    const task = tasks[i];
+    const r = task ? replay.stops[k++] : undefined;
     const loc = task ? request.locations[task.location_id] : undefined;
     const info = day.enrichment.get(orderNo) ?? null;
     const weightKg = task?.demand[0] ?? 0;
     const pallets = task?.demand[1] ?? 0;
     loadKg += weightKg; loadPallets += pallets;
-    const travelToSec = task ? leg.durSec(prevLoc, task.location_id) : 0;
-    meters += task ? leg.distM(prevLoc, task.location_id) : 0;
-    const arrival = t + travelToSec;
-    const twEarly = task?.tw_early ?? 0;
-    const twLate = task?.tw_late ?? 0;
-    const serviceStart = Math.max(arrival, twEarly);
-    const serviceSec = task?.service_seconds ?? 0;
-    const departure = serviceStart + serviceSec;
-    if (task) { prevLoc = task.location_id; t = departure; }
+    const arrival = r?.arrival ?? lastDeparture;
+    const serviceStart = r?.serviceStart ?? arrival;
+    const departure = r?.departure ?? serviceStart;
+    lastDeparture = departure;
     return {
       orderId: info?.id ?? null,
       orderNo,
@@ -69,19 +69,20 @@ export function evaluateTrip(inp: EvaluateTripInput): PlanTrip {
       arrivalSec: arrival,
       serviceStartSec: serviceStart,
       departureSec: departure,
-      twStartSec: twEarly,
-      twEndSec: twLate,
+      twStartSec: task?.tw_early ?? task?.time_windows?.[0]?.early ?? 0,
+      twEndSec: r?.windowLate ?? task?.tw_late ?? 0,
       pallets, weightKg,
-      serviceMin: Math.round(serviceSec / 60),
+      serviceMin: Math.round((departure - serviceStart) / 60),
       waitSec: waitSec(arrival, serviceStart),
-      travelToSec,
-      lateBySec: lateSec(arrival, twLate),
+      travelToSec: r?.travelToSec ?? 0,
+      lateBySec: r ? lateSec(serviceStart, r.windowLate) : 0, // a missed window starts at arrival, past its late bound
       requiresTailLift: Boolean(info?.requiresTailLift),
       maxTonnage: info?.maxTonnage ?? null,
+      ...(r?.sharedDrop ? { sharedDrop: true } : {}),
     };
   });
-  meters += prevLoc !== depotLoc ? leg.distM(prevLoc, depotLoc) : 0;
-  const endSec = prevLoc !== depotLoc ? t + leg.durSec(prevLoc, depotLoc) : inp.startSec;
+  const meters = replay.meters;
+  const endSec = replay.endSec;
   const distanceKm = metersToKm(meters);
   return {
     index: inp.tripIndex,

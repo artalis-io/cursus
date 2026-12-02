@@ -78,12 +78,27 @@ test('reordering changes arrivals (and, in general, distance)', () => {
 });
 
 test('respects time windows: wait at tw_early, lateness past tw_late', () => {
-  // ORD-2 opens at 1000 and must close by 500 (already late on arrival 732).
-  const trip = evalOrder(request({ 2: { tw_early: 1000, tw_late: 500 } }), ['ORD-1', 'ORD-2']);
-  const s2 = trip.stops[1]!;
-  assert.equal(s2.arrivalSec, 732);
-  assert.equal(s2.serviceStartSec, 1000);      // waits for the window to open
-  assert.equal(s2.waitSec, 268);               // 1000 - 732
-  assert.equal(s2.lateBySec, 232);             // 732 - 500
-  assert.equal(s2.departureSec, 1600);         // 1000 + 600 service
+  // ORD-2 opens at 1000: the truck arrives at 732 and waits.
+  const waits = evalOrder(request({ 2: { tw_early: 1000, tw_late: 2000 } }), ['ORD-1', 'ORD-2']).stops[1]!;
+  assert.equal(waits.arrivalSec, 732);
+  assert.equal(waits.serviceStartSec, 1000);   // waits for the window to open
+  assert.equal(waits.waitSec, 268);            // 1000 - 732
+  assert.equal(waits.lateBySec, 0);
+  assert.equal(waits.departureSec, 1600);      // 1000 + 600 service
+  // ORD-2 closed at 500: arriving at 732 is late by 232; unloading starts on arrival.
+  const late = evalOrder(request({ 2: { tw_early: 0, tw_late: 500 } }), ['ORD-1', 'ORD-2']).stops[1]!;
+  assert.equal(late.serviceStartSec, 732);
+  assert.equal(late.lateBySec, 232);           // 732 - 500
+  assert.equal(late.departureSec, 1332);
+});
+
+test('shared drop: members delivered together are unloaded once; splitting them pays twice', () => {
+  const req = request({ 1: { service_group: 9 }, 2: { location_id: 1, service_group: 9 } });
+  const together = evalOrder(req, ['ORD-1', 'ORD-2']);
+  assert.deepEqual(together.stops.map((s) => [s.arrivalSec, s.serviceStartSec, s.departureSec]), [[11, 11, 11], [11, 11, 611]]);
+  assert.deepEqual(together.stops.map((s) => s.serviceMin), [0, 10]);
+  assert.equal(together.endSec, 611 + 101);
+  const split = evalOrder(req, ['ORD-1', 'ORD-3', 'ORD-2']);
+  assert.deepEqual(split.stops.map((s) => s.serviceMin), [10, 10, 10]);
+  assert.equal(split.stops.some((s) => s.sharedDrop), false);
 });
