@@ -463,3 +463,13 @@ test('disjunct receiving windows: served in a later window, or missed', () => {
   const missed = [{ request_id: 101, task_id: 1, type: 'delivery', trip_index: 0, arrival: 2011, service_start: 2011, departure: 2611 }];
   assert.deepEqual(violationTypes(mapSolutionToPlan(mkInputs(request, oneTrip(missed)))), ['HARD_TW']);
 });
+
+test('flexible departure: leaving after the shift start is valid and duty counts from the actual departure', () => {
+  const request = dropRequest();
+  request.vehicles[0]!.shift_early = 0;
+  request.vehicles[0]!.max_duration = 800;   // 1000 -> 1712 is 712 s; from shift start it would be 1712
+  request.vehicles[0]!.flexible_departure = true;
+  assert.deepEqual(violationTypes(mapSolutionToPlan(mkInputs(request, oneTrip(dropStops)))), []);
+  request.vehicles[0]!.max_duration = 700;   // 712 > 700
+  assert.deepEqual(violationTypes(mapSolutionToPlan(mkInputs(request, oneTrip(dropStops)))), ['DURATION']);
+});

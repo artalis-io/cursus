@@ -33,6 +33,9 @@ export interface SurgeRequestVehicle {
   max_distance?: number;  // meters
   max_duration?: number;  // seconds
   trip_reload_seconds?: number; // depot dwell between trips
+  // May leave later than shift_early when that shortens the duty; max_duration
+  // then counts from the actual departure (Surge flexible_departure).
+  flexible_departure?: boolean;
 }
 
 export interface SurgeRequestDef {
