@@ -1,16 +1,23 @@
+import {operatingSummary} from '@/lib/operating-limits';
+import {deadlineSlack} from '../../../server/src/schedule-review';
 import { Ban, CheckCircle2, AlertTriangle, Pin, PinOff, X, RotateCcw, SlidersHorizontal, ChevronRight, ChevronUp, ChevronDown, ArrowLeft, ArrowRight, Lock, LockOpen, GripVertical, ListOrdered, Loader2 } from 'lucide-react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
 import { hhmm, km, money, pct, ratio } from '@/lib/format';
-import { setDraggedOrder, isOrderDrag, readDraggedOrder } from '@/lib/dnd';
+import { setDraggedOrder, isOrderDrag, readDraggedOrder,deliveryToken,deliveryReference } from '@/lib/dnd';
 import { violationDetail } from '@/lib/violations';
+import { selectedUnassigned } from '@/lib/unassigned-selection';
 import { NarrationPanel } from '@/components/NarrationPanel';
+import {SelectionTrail} from './SelectionTrail';
+import {ShipmentDetails} from '@/components/ShipmentDetails';
+import {selectedStop} from '@/lib/stop-selection';
 import { api } from '@/lib/api';
-import { useT } from '@/i18n';
+import { useI18n, useT } from '@/i18n';
 import { useEffect, useRef, useState } from 'react';
 import type { Plan, Scenario, Selection, Vehicle, Trip, Stop, ValidationViolation, VehicleConstraintPatch } from '@/types';
+import { usePermission } from '@/permissions';
 
 function Field({ label, value, warn }: { label: string; value: string; warn?: boolean }) {
   return (
@@ -46,15 +53,16 @@ function StopDetail({ stop, vehicle }: { stop: Stop; vehicle: Vehicle }) {
           {sizeMiss && <div>{t('constraint.sizeMiss', { t: vehicle.tonnage ?? 0, max: stop.maxTonnage ?? 0 })}</div>}
         </div>
       )}
+      {stop.unknownFacts?.length ? <div role="note" className="rounded border border-warning/40 px-2 py-1 text-xs text-warning">{t('preliminary.unknownFacts')}: {stop.unknownFacts.map(code=>t(`preliminary.fact.${code}`)).join(', ')}</div> : null}
       <Separator />
       <Field label={t('inspector.arrival')} value={hhmm(stop.arrivalSec)} warn={late} />
       <Field label={t('inspector.service')} value={`${hhmm(stop.serviceStartSec)}–${hhmm(stop.departureSec)}`} />
-      <Field label={t('inspector.timeWindow')} value={`${hhmm(stop.twStartSec)}–${hhmm(stop.twEndSec)}`} />
+      <Field label={t('inspector.timeWindow')} value={stop.timeWindows?stop.timeWindows.map(w=>`${hhmm(w.early)}–${hhmm(w.late)}`).join(' / '):`${hhmm(stop.twStartSec)}–${hhmm(stop.twEndSec)}`} />
       {stop.waitSec > 0 && <Field label={t('inspector.wait')} value={t('inspector.minN', { n: Math.round(stop.waitSec / 60) })} />}
       {late && <Field label={t('inspector.lateBy')} value={t('inspector.minN', { n: Math.round(stop.lateBySec / 60) })} warn />}
       <Separator />
       <Field label={t('inspector.weight')} value={kg(stop.weightKg)} />
-      <Field label={t('inspector.pallets')} value={plt(stop.pallets)} />
+      <Field label={t('inspector.pallets')} value={stop.unknownFacts?.includes('pallet_quantity')?t('preliminary.unknown'):plt(stop.pallets)} />
       <Field label={t('inspector.serviceTime')} value={stop.sharedDrop ? t('inspector.sharedDropMin', { n: stop.serviceMin }) : t('inspector.minN', { n: stop.serviceMin })} />
       <Field label={t('inspector.travelTo')} value={t('inspector.minN', { n: Math.round(stop.travelToSec / 60) })} />
     </div>
@@ -70,8 +78,9 @@ function routeRationale(trip: Trip): { windowDriven: boolean; tight: number; lat
   for (const s of trip.stops) {
     const hasWindow = s.twEndSec < 86_400 || s.twStartSec > 0;
     if (hasWindow) windowed++;
-    if (s.lateBySec > 1) late++;
-    else if (hasWindow && s.twEndSec - s.arrivalSec < 1800) tight++; // <30 min slack
+    const slack=deadlineSlack(s);
+    if(slack.state==='late')late++;
+    else if(slack.state==='within30')tight++; // service-start closing slack; review threshold only
     if (s.waitSec > 60) waits++;
   }
   return { windowDriven: windowed >= Math.ceil(trip.stops.length / 2), tight, late, waits };
@@ -80,9 +89,10 @@ function routeRationale(trip: Trip): { windowDriven: boolean; tight: number; lat
 /* Reorder a trip's stops to match a staged sequence (order numbers), stable for
  * any stop not named in it. Used to reflect a drag-reorder in the list before
  * Replan (the plan itself only changes on Replan). */
-function reorderTripStops(trip: Trip, orderNos: string[]): Trip {
-  const pos = new Map(orderNos.map((o, i) => [o, i]));
-  const stops = [...trip.stops].sort((a, b) => (pos.get(a.orderNo) ?? Infinity) - (pos.get(b.orderNo) ?? Infinity));
+function reorderTripStops(trip: Trip, orderNos: string[],requestIds?:number[]): Trip {
+  const key=(s:{orderNo:string;requestId?:number})=>requestIds?deliveryToken(s.orderNo,s.requestId):s.orderNo;
+  const pos = new Map(orderNos.map((o, i) => [requestIds?deliveryToken(o,requestIds[i]):o, i]));
+  const stops = [...trip.stops].sort((a, b) => (pos.get(key(a)) ?? Infinity) - (pos.get(key(b)) ?? Infinity));
   return { ...trip, stops };
 }
 
@@ -93,7 +103,7 @@ function reorderTripStops(trip: Trip, orderNos: string[]): Trip {
 function useReorderPreview(
   planId: string, vehicleId: number, base: Trip | undefined, orderNos: string[], enabled: boolean,
 ): { trip: Trip | null; loading: boolean; error: boolean } {
-  const [trip, setTrip] = useState<Trip | null>(null);
+  const [trip, setTrip] = useState<{key:string;value:Trip} | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
   const key = enabled && base ? `${planId}|${vehicleId}|${base.index}|${orderNos.join(',')}` : '';
@@ -103,19 +113,20 @@ function useReorderPreview(
     if (!key || !base) { setTrip(null); setLoading(false); setError(false); return; }
     setLoading(true); setError(false);
     let cancelled = false;
-    api.evaluateTrip(planId, { vehicleId, tripIndex: base.index, startSec: base.startSec, reloadSecAfter: base.reloadSecAfter, orderNos })
-      .then((r) => { if (!cancelled && latest.current === key) { setTrip(r.trip); setLoading(false); } })
+    const refs=orderNos.map(deliveryReference);
+    api.evaluateTrip(planId, { vehicleId, tripIndex: base.index, startSec: base.startSec, reloadSecAfter: base.reloadSecAfter, orderNos:refs.map(r=>r.orderNo),...(refs.every(r=>r.requestId!==undefined)?{requestIds:refs.map(r=>r.requestId!)}:{}) })
+      .then((r) => { if (!cancelled && latest.current === key) { setTrip({key,value:r.trip}); setLoading(false); } })
       .catch(() => { if (!cancelled && latest.current === key) { setTrip(null); setLoading(false); setError(true); } });
     return () => { cancelled = true; };
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
-  return { trip, loading, error };
+  return { trip:trip?.key===key?trip.value:null, loading, error };
 }
 
-function TripDetail({ trip, vehicle, currency, onSelectStop, canDrag, onResequence, pending, preview, phase }: { trip: Trip; vehicle: Vehicle; currency: string; onSelectStop: (seq: number) => void; canDrag?: boolean; onResequence?: (newOrderNos: string[]) => void; pending?: boolean; preview?: boolean; phase?: 'none' | 'pending' | 'loading' | 'preview' | 'error' }) {
+function TripDetail({ trip, vehicle, currency, onSelectStop, canDrag, onResequence, pending, preview, phase }: { trip: Trip; vehicle: Vehicle; currency: string; onSelectStop: (seq: number,requestId?:number) => void; canDrag?: boolean; onResequence?: (newOrderNos: string[]) => void; pending?: boolean; preview?: boolean; phase?: 'none' | 'pending' | 'loading' | 'preview' | 'error' }) {
   const t = useT();
   const why = routeRationale(trip);
   const [overSeq, setOverSeq] = useState<number | null>(null);
-  const order = trip.stops.map((s) => s.orderNo);
+  const order = trip.stops.map((s) => deliveryToken(s.orderNo,s.requestId));
   const orderSig = order.join(',');
   const listRef = useRef<HTMLOListElement>(null);
   // After a keyboard move the list re-renders; return focus to the moved stop's
@@ -136,7 +147,7 @@ function TripDetail({ trip, vehicle, currency, onSelectStop, canDrag, onResequen
     const from = order.indexOf(draggedOrderNo);
     const target = trip.stops.find((s) => s.seq === targetSeq);
     if (from < 0 || !target) return;                 // dragged stop not in this trip (cross-vehicle drag)
-    const to = order.indexOf(target.orderNo);
+    const to = order.indexOf(deliveryToken(target.orderNo,target.requestId));
     if (to < 0 || from === to) return;
     const next = [...order];
     next.splice(from, 1);
@@ -199,13 +210,13 @@ function TripDetail({ trip, vehicle, currency, onSelectStop, canDrag, onResequen
           const reorderable = canDrag && !!onResequence;
           const name = s.customer ?? s.orderNo;
           return (
-            <li key={s.seq}
+            <li key={s.requestId??s.seq}
               onDragOver={reorderable ? (e) => { if (isOrderDrag(e)) { e.preventDefault(); if (overSeq !== s.seq) setOverSeq(s.seq); } } : undefined}
               onDragLeave={reorderable ? () => setOverSeq((v) => (v === s.seq ? null : v)) : undefined}
               onDrop={reorderable ? (e) => { e.preventDefault(); setOverSeq(null); const o = readDraggedOrder(e); if (o) reorder(o, s.seq); } : undefined}
               className={`group flex items-stretch gap-0.5 ${overSeq === s.seq ? 'rounded ring-2 ring-primary/50' : ''}`}>
-              <button type="button" onClick={() => onSelectStop(s.seq)}
-                draggable={canDrag} onDragStart={canDrag ? (e) => setDraggedOrder(e, s.orderNo) : undefined}
+              <button type="button" onClick={() => onSelectStop(s.seq,s.requestId)} data-request-id={s.requestId}
+                draggable={canDrag} onDragStart={canDrag ? (e) => setDraggedOrder(e, s.orderNo,s.requestId) : undefined}
                 title={canDrag ? t(reorderable ? 'inspector.dragStop' : 'inspector.dragToReassign') : undefined}
                 className={`flex min-w-0 flex-1 items-baseline justify-between gap-2 rounded px-1 py-1 text-left text-xs hover:bg-accent ${canDrag ? 'cursor-grab active:cursor-grabbing' : ''}`}>
                 <span className="flex min-w-0 items-baseline truncate">
@@ -217,12 +228,12 @@ function TripDetail({ trip, vehicle, currency, onSelectStop, canDrag, onResequen
               </button>
               {reorderable && (
                 <span className="flex shrink-0 flex-col justify-center opacity-40 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-                  <button type="button" data-move={`${s.orderNo}:-1`} disabled={i === 0} onClick={() => moveStop(i, -1)}
+                  <button type="button" data-move={`${deliveryToken(s.orderNo,s.requestId)}:-1`} disabled={i === 0} onClick={() => moveStop(i, -1)}
                     aria-label={t('inspector.moveEarlier', { name })} title={t('inspector.moveEarlier', { name })}
                     className="flex h-3.5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-25">
                     <ChevronUp className="h-3 w-3" />
                   </button>
-                  <button type="button" data-move={`${s.orderNo}:1`} disabled={i === trip.stops.length - 1} onClick={() => moveStop(i, 1)}
+                  <button type="button" data-move={`${deliveryToken(s.orderNo,s.requestId)}:1`} disabled={i === trip.stops.length - 1} onClick={() => moveStop(i, 1)}
                     aria-label={t('inspector.moveLater', { name })} title={t('inspector.moveLater', { name })}
                     className="flex h-3.5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-25">
                     <ChevronDown className="h-3 w-3" />
@@ -242,17 +253,18 @@ function TripDetail({ trip, vehicle, currency, onSelectStop, canDrag, onResequen
  * until it answers we blank the order-dependent numbers (pending), then show the
  * recomputed ones (preview). The preview trip's stop `seq` is realigned to the
  * solved trip by order number so stop selection stays stable. */
-function TripView({ planId, vehicle, trip, displayTrip, reorderPending, currency, canDrag, onSelectStop, onResequence }: {
+function TripView({ planId, vehicle, trip, displayTrip, reorderPending, currency, canDrag, onSelectStop, onResequence,previewAllowed=true }: {
   planId: string; vehicle: Vehicle; trip: Trip; displayTrip: Trip; reorderPending: boolean;
-  currency: string; canDrag?: boolean; onSelectStop: (seq: number) => void; onResequence?: (newOrderNos: string[]) => void;
+  currency: string; canDrag?: boolean; onSelectStop: (seq: number,requestId?:number) => void; onResequence?: (newOrderNos: string[]) => void;
+  previewAllowed?:boolean;
 }) {
-  const orderNos = displayTrip.stops.map((s) => s.orderNo);
-  const { trip: previewTrip, loading, error } = useReorderPreview(planId, vehicle.id, trip, orderNos, reorderPending);
-  const ready = reorderPending && !!previewTrip;
+  const orderNos = displayTrip.stops.map((s) => deliveryToken(s.orderNo,s.requestId));
+  const { trip: previewTrip, loading, error } = useReorderPreview(planId, vehicle.id, trip, orderNos, reorderPending&&previewAllowed);
+  const ready = reorderPending && previewAllowed&&!!previewTrip;
   let show = displayTrip;
   if (ready && previewTrip) {
-    const seqByOrder = new Map(trip.stops.map((s) => [s.orderNo, s.seq]));
-    show = { ...previewTrip, stops: previewTrip.stops.map((s) => ({ ...s, seq: seqByOrder.get(s.orderNo) ?? s.seq })) };
+    const seqByOrder = new Map(trip.stops.map((s) => [deliveryToken(s.orderNo,s.requestId), s.seq]));
+    show = { ...previewTrip, stops: previewTrip.stops.map((s) => ({ ...s, seq: seqByOrder.get(deliveryToken(s.orderNo,s.requestId)) ?? s.seq })) };
   }
   // Hint state: nothing while idle; recomputing / preview-ready / failed otherwise.
   const phase = !reorderPending ? 'none' : ready ? 'preview' : loading ? 'loading' : error ? 'error' : 'pending';
@@ -266,8 +278,8 @@ function TripView({ planId, vehicle, trip, displayTrip, reorderPending, currency
 /* Per-stop manual assignment overrides: pin an order to its current vehicle,
  * move it to another, or forbid a vehicle. These accumulate on the scenario and
  * take effect on the next Replan (they do not solve immediately). */
-function AssignmentSection({ plan, scenario, orderNo, currentVehicleId, onPin, onUnpin, onForbid, disabled }: {
-  plan: Plan; scenario: Scenario; orderNo: string; currentVehicleId: number;
+function AssignmentSection({ plan, scenario, orderNo,requestId, currentVehicleId, onPin, onUnpin, onForbid, disabled }: {
+  plan: Plan; scenario: Scenario; orderNo: string;requestId?:number; currentVehicleId: number;
   onPin: (orderNo: string, vehicleId: number) => void;
   onUnpin: (orderNo: string) => void;
   onForbid: (orderNo: string, vehicleId: number) => void;
@@ -275,8 +287,9 @@ function AssignmentSection({ plan, scenario, orderNo, currentVehicleId, onPin, o
 }) {
   const t = useT();
   const refOf = (id: number): string => plan.vehicles.find((v) => v.id === id)?.ref ?? `#${id}`;
-  const pin = scenario.pins.find((p) => p.orderNo === orderNo);
-  const forbidden = scenario.forbids.filter((f) => f.orderNo === orderNo).map((f) => f.vehicleId);
+  const pin = scenario.pins.find(p=>p.orderNo===orderNo&&(p.requestId===undefined||p.requestId===requestId));
+  const forbidden = scenario.forbids.filter(f=>f.orderNo===orderNo&&(f.requestId===undefined||f.requestId===requestId)).map(f=>f.vehicleId);
+  const token=deliveryToken(orderNo,requestId);
   const curRef = refOf(currentVehicleId);
   const others = plan.vehicles.filter((v) => v.id !== currentVehicleId);
 
@@ -286,24 +299,24 @@ function AssignmentSection({ plan, scenario, orderNo, currentVehicleId, onPin, o
       {pin ? (
         <div className="flex items-center justify-between gap-2">
           <Badge variant="outline" className="gap-1"><Pin className="h-3 w-3" /> {t('inspector.pinned', { ref: refOf(pin.vehicleId) })}</Badge>
-          <button type="button" disabled={disabled} onClick={() => onUnpin(orderNo)} className="inline-flex items-center gap-1 rounded border border-divider px-1.5 py-0.5 text-[11px] hover:bg-accent disabled:opacity-40">
+          <button type="button" disabled={disabled} onClick={() => onUnpin(deliveryToken(orderNo,pin.requestId))} className="inline-flex items-center gap-1 rounded border border-divider px-1.5 py-0.5 text-[11px] hover:bg-accent disabled:opacity-40">
             <PinOff className="h-3 w-3" /> {t('inspector.unpin')}
           </button>
         </div>
       ) : (
-        <button type="button" disabled={disabled} onClick={() => onPin(orderNo, currentVehicleId)}
+        <button type="button" disabled={disabled} onClick={() => onPin(token, currentVehicleId)}
           className="flex w-full items-center justify-center gap-1.5 rounded border border-divider px-2 py-1 text-xs hover:bg-accent disabled:opacity-40">
           <Pin className="h-3.5 w-3.5" /> {t('inspector.pinHere', { ref: curRef })}
         </button>
       )}
 
       <div className="flex items-center gap-1.5">
-        <select defaultValue="" disabled={disabled} onChange={(e) => { const id = Number(e.target.value); if (id) { onPin(orderNo, id); e.target.value = ''; } }}
+        <select defaultValue="" disabled={disabled} onChange={(e) => { const id = Number(e.target.value); if (e.target.value!=='') { onPin(token, id); e.target.value = ''; } }}
           className="h-7 min-w-0 flex-1 rounded border border-divider bg-card px-1.5 text-xs disabled:opacity-40">
           <option value="" disabled>{t('inspector.moveTo')}</option>
           {others.map((v) => <option key={v.id} value={v.id}>{v.ref}{v.vehicleClass ? ` · ${v.vehicleClass.replace(/_/g, ' ')}` : ''}</option>)}
         </select>
-        <button type="button" disabled={disabled} onClick={() => onForbid(orderNo, currentVehicleId)} title={t('inspector.forbidHere', { ref: curRef })}
+        <button type="button" disabled={disabled} onClick={() => onForbid(token, currentVehicleId)} title={t('inspector.forbidHere', { ref: curRef })}
           className="inline-flex items-center gap-1 rounded border border-warning/40 px-1.5 py-1 text-[11px] text-warning hover:bg-warning/10 disabled:opacity-40">
           <Ban className="h-3 w-3" /> {t('inspector.forbidHere', { ref: curRef })}
         </button>
@@ -320,11 +333,11 @@ function AssignmentSection({ plan, scenario, orderNo, currentVehicleId, onPin, o
 /* Staged per-vehicle constraint editor: capacity, shift window, and max trips/
  * distance/duration. Blank fields keep the dataset default; changes stage on the
  * scenario and apply on the next Replan. */
-function ConstraintsEditor({ vehicle, override, onSet, onClear, disabled }: {
-  vehicle: Vehicle; override?: import('@/types').VehicleOverride;
+function ConstraintsEditor({ vehicle, limits, override, onSet, onClear, disabled }: {
+  vehicle: Vehicle; limits?:import('../../../server/src/fleet-contract').FleetFact; override?: import('@/types').VehicleOverride;
   onSet: (patch: VehicleConstraintPatch) => void; onClear: () => void; disabled?: boolean;
 }) {
-  const t = useT();
+  const t = useT();const {lang}=useI18n();
   const [open, setOpen] = useState(Boolean(override));
   const timeToSec = (v: string): number | undefined => { if (!v) return undefined; const [h, m] = v.split(':').map(Number); return h * 3600 + m * 60; };
   const secToTime = (s?: number): string => (s == null ? '' : hhmm(s));
@@ -344,10 +357,12 @@ function ConstraintsEditor({ vehicle, override, onSet, onClear, disabled }: {
             <Num label={t('inspector.capPlt')} def={override?.capacityPallets} ph={vehicle.capacityPallets} onCommit={(v) => onSet({ capacityPallets: v })} disabled={disabled} />
             <Field2 label={t('inspector.shiftStart')}><input type="time" disabled={disabled} defaultValue={secToTime(override?.shiftEarlySec)} onChange={(e) => onSet({ shiftEarlySec: timeToSec(e.target.value) })} className="h-7 w-full rounded border border-divider bg-card px-1 text-xs disabled:opacity-40" /></Field2>
             <Field2 label={t('inspector.shiftEnd')}><input type="time" disabled={disabled} defaultValue={secToTime(override?.shiftLateSec)} onChange={(e) => onSet({ shiftLateSec: timeToSec(e.target.value) })} className="h-7 w-full rounded border border-divider bg-card px-1 text-xs disabled:opacity-40" /></Field2>
-            <Num label={t('inspector.maxTrips')} def={override?.maxTrips} ph={vehicle.tripCount} onCommit={(v) => onSet({ maxTrips: v })} disabled={disabled} />
-            <Num label={t('inspector.maxDist')} def={override?.maxDistanceKm} ph={Math.round(vehicle.distanceKm)} onCommit={(v) => onSet({ maxDistanceKm: v })} disabled={disabled} />
+            <Num label={t('inspector.maxTrips')} def={override?.maxTrips} ph={limits?.maxTrips??undefined} onCommit={(v) => onSet({ maxTrips: v })} disabled={disabled} />
+            <Num label={t('inspector.maxDist')} def={override?.maxDistanceKm} ph={limits?.maxDistanceKm??undefined} onCommit={(v) => onSet({ maxDistanceKm: v })} disabled={disabled} />
+            <Num label={lang==='hu'?'Max. időtartam (perc)':'Maximum duration (minutes)'} def={override?.maxDurationMin} ph={limits?.maxDurationSec==null?undefined:limits.maxDurationSec/60} onCommit={v=>onSet({maxDurationMin:v})} disabled={disabled}/>
           </div>
           <p className="text-[10px] text-muted-foreground">{t('inspector.constraintsHint')}</p>
+          {limits?.operatingLimits&&<p className="text-[10px] text-muted-foreground">{operatingSummary(limits.operatingLimits,lang==='hu')}</p>}
           {has && (
             <button type="button" onClick={onClear} className="flex w-full items-center justify-center gap-1.5 rounded border border-divider px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent">
               <X className="h-3 w-3" /> {t('inspector.clearConstraints')}
@@ -362,10 +377,10 @@ function ConstraintsEditor({ vehicle, override, onSet, onClear, disabled }: {
 function Field2({ label, children }: { label: string; children: React.ReactNode }) {
   return <label className="block"><span className="mb-0.5 block text-[10px] text-muted-foreground">{label}</span>{children}</label>;
 }
-function Num({ label, def, ph, onCommit, disabled }: { label: string; def?: number; ph: number; onCommit: (v: number | undefined) => void; disabled?: boolean }) {
+function Num({ label, def, ph, onCommit, disabled }: { label: string; def?: number; ph?: number; onCommit: (v: number | undefined) => void; disabled?: boolean }) {
   return (
     <Field2 label={label}>
-      <input type="number" disabled={disabled} defaultValue={def ?? ''} placeholder={String(ph)}
+      <input type="number" disabled={disabled} defaultValue={def ?? ''} placeholder={ph===undefined?'—':String(ph)}
         onBlur={(e) => { const n = Number(e.target.value); onCommit(e.target.value.trim() === '' || Number.isNaN(n) ? undefined : n); }}
         onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
         className="h-7 w-full rounded border border-divider bg-card px-1.5 text-xs disabled:opacity-40" />
@@ -453,7 +468,8 @@ function LoadTab({ vehicle }: { vehicle: Vehicle }) {
   );
 }
 
-export function Inspector({ plan, scenario, selection, onSelect, onBack, onForward, canGoBack, canGoForward, onMarkUnavailable, onRestoreVehicle, onSetConstraint, onClearConstraint, solving, onPin, onUnpin, onForbid, onClearOverrides, onSetSequence, onClearSequence }: {
+export function Inspector({ plan, scenario, selection, onSelect, onBack, onForward, canGoBack, canGoForward, onMarkUnavailable, onRestoreVehicle, onSetConstraint, onClearConstraint, solving, onPin, onUnpin, onForbid, onClearOverrides, onSetSequence, onClearSequence, manualActions, showAutomaticActions=false, fleet, onClose }: {
+  manualActions?:React.ReactNode;showAutomaticActions?:boolean;fleet?:Vehicle[];onClose?:()=>void;
   plan: Plan; baseline: Plan; scenario: Scenario; selection: Selection; onSelect: (s: Selection) => void; onMarkUnavailable: (id: number) => void; solving: boolean;
   onBack: () => void; onForward: () => void; canGoBack: boolean; canGoForward: boolean;
   onRestoreVehicle: (id: number) => void;
@@ -467,40 +483,44 @@ export function Inspector({ plan, scenario, selection, onSelect, onBack, onForwa
   onClearSequence?: (vehicleId: number) => void;
 }) {
   const t = useT();
+  const canEdit = usePermission('scenario.edit');
   const overrideCount = scenario.pins.length + scenario.forbids.length;
   const currency = plan.cost?.currency ?? 'HUF';
-  const nav = { onBack, onForward, canGoBack, canGoForward };
+  const nav = { onBack, onForward, canGoBack, canGoForward, onClose, contextKey:JSON.stringify([plan.id,selection]) };
   // Unassigned order context.
   if (selection?.kind === 'unassigned') {
-    const u = plan.unassigned.find((x) => x.orderNo === selection.orderNo);
-    const pin = u ? scenario.pins.find((p) => p.orderNo === u.orderNo) : undefined;
+    const u = selectedUnassigned(plan.unassigned,selection);
+    const pin = u ? scenario.pins.find(p=>p.orderNo===u.orderNo&&(p.requestId===undefined||p.requestId===u.requestId)) : undefined;
     const refOf = (id: number): string => plan.vehicles.find((v) => v.id === id)?.ref ?? `#${id}`;
     return (
       <Panel nav={nav}>
         {u ? (
           <div className="space-y-2 p-3">
+            <SelectionTrail plan={plan} selection={selection} fleet={fleet} onSelect={onSelect}/>
             <div className="text-sm font-semibold">{u.customer ?? `Order ${u.orderNo}`}</div>
             <div className="tnum text-xs text-muted-foreground">#{u.orderNo}{u.city ? ` · ${u.city}` : ''}</div>
             <Separator />
             <Badge variant="warning">{t('inspector.unassignedBadge')}</Badge>
-            <p className="text-xs text-muted-foreground">{u.reason ?? t('inspector.unassignedReason')}</p>
+            <p className="text-xs text-muted-foreground">{u.reasonCode?t(`unassigned.${u.reasonCode}`):u.reason ?? t('inspector.unassignedReason')}</p>
+            {u.reasonCode!=='MANUAL_UNASSIGNED'&&<p className="text-[10px] text-muted-foreground">{t('placement.reasonScope')}</p>}
             {/* Assign by hand: pin this unassigned order to a chosen vehicle, applied on Replan. */}
-            <div className="space-y-2 rounded-md border border-divider bg-muted/30 p-2.5">
+            {manualActions??(canEdit && <div className="space-y-2 rounded-md border border-divider bg-muted/30 p-2.5">
               <div className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">{t('inspector.assignByHand')}</div>
               {pin ? (
                 <div className="flex items-center justify-between gap-2">
                   <Badge variant="outline" className="gap-1"><Pin className="h-3 w-3" /> {t('inspector.pinned', { ref: refOf(pin.vehicleId) })}</Badge>
-                  <button type="button" onClick={() => onUnpin(u.orderNo)} className="inline-flex items-center gap-1 rounded border border-divider px-1.5 py-0.5 text-[11px] hover:bg-accent"><PinOff className="h-3 w-3" /> {t('inspector.unpin')}</button>
+                  <button type="button" onClick={() => onUnpin(deliveryToken(u.orderNo,pin.requestId))} className="inline-flex items-center gap-1 rounded border border-divider px-1.5 py-0.5 text-[11px] hover:bg-accent"><PinOff className="h-3 w-3" /> {t('inspector.unpin')}</button>
                 </div>
               ) : (
-                <select defaultValue="" disabled={solving} onChange={(e) => { const id = Number(e.target.value); if (id) onPin(u.orderNo, id); }}
+                <select defaultValue="" disabled={solving} onChange={(e) => { const id = Number(e.target.value); if (e.target.value!=='') onPin(deliveryToken(u.orderNo,u.requestId), id); }}
                   className="h-7 w-full rounded border border-divider bg-card px-1.5 text-xs disabled:opacity-40">
                   <option value="" disabled>{t('inspector.assignTo')}</option>
                   {plan.vehicles.map((v) => <option key={v.id} value={v.id}>{v.ref}{v.vehicleClass ? ` · ${v.vehicleClass.replace(/_/g, ' ')}` : ''}</option>)}
                 </select>
               )}
               <p className="text-[10px] text-muted-foreground">{t('inspector.overrideHint')}</p>
-            </div>
+            </div>)}
+            <ShipmentDetails plan={plan} requestId={u.requestId}/>
           </div>
         ) : <Empty planId={plan.id} />}
       </Panel>
@@ -508,69 +528,50 @@ export function Inspector({ plan, scenario, selection, onSelect, onBack, onForwa
   }
 
   const vehicleId = selection ? selection.vehicleId : null;
-  const vehicle = vehicleId != null ? plan.vehicles.find((v) => v.id === vehicleId) : undefined;
+  const vehicle = vehicleId != null ? (fleet??plan.vehicles).find((v) => v.id === vehicleId) : undefined;
   if (!vehicle) return <Panel nav={nav}><Empty planId={plan.id} /></Panel>;
 
   const trip = selection && (selection.kind === 'trip' || selection.kind === 'stop')
     ? vehicle.trips.find((t) => t.index === selection.tripIndex) : undefined;
-  const stop = selection?.kind === 'stop' && trip ? trip.stops.find((s) => s.seq === selection.seq) : undefined;
+  const stop = selection?.kind === 'stop' && trip ? selectedStop(trip.stops,selection,plan.id) : undefined;
+  if((selection?.kind==='stop'&&!stop)||(selection?.kind==='trip'&&!trip))return <Panel nav={nav}><Empty planId={plan.id}/></Panel>;
   // Reflect a staged reorder/lock in the stop list (the plan only updates on Replan).
   const stagedSeq = scenario.sequences.find((q) => q.vehicleId === vehicle.id);
-  const displayTrip = trip && stagedSeq ? reorderTripStops(trip, stagedSeq.orderNos) : trip;
+  const displayTrip = canEdit && trip && stagedSeq ? reorderTripStops(trip, stagedSeq.orderNos,stagedSeq.requestIds) : trip;
   // This trip is "pending" if a reorder (not a lock) changed its displayed order.
   const reorderPending = !!displayTrip && !!trip && !stagedSeq?.locked
-    && displayTrip.stops.some((s, i) => s.orderNo !== trip.stops[i]?.orderNo);
+    && displayTrip.stops.some((s, i) => deliveryToken(s.orderNo,s.requestId) !== deliveryToken(trip.stops[i]!.orderNo,trip.stops[i]!.requestId));
 
   return (
     <Panel nav={nav}>
-      <Tabs defaultValue="details" className="flex min-h-0 flex-1 flex-col">
+      <Tabs key={JSON.stringify([plan.id,vehicle.id,selection?.kind,trip?.index,stop?.requestId??stop?.seq])} defaultValue="details" className="min-w-0">
         <div className="px-3 pt-3">
           <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1">
             <span className="h-3 w-3 shrink-0 rounded-sm" style={{ backgroundColor: vehicle.color }} />
-            <button type="button" onClick={() => onSelect({ kind: 'vehicle', vehicleId: vehicle.id })}
-              className={`font-semibold ${trip ? 'hover:underline' : ''}`} title={trip ? t('inspector.backToVehicle') : undefined}>{vehicle.ref}</button>
+            <SelectionTrail plan={plan} selection={selection} fleet={fleet} onSelect={onSelect}/>
             {vehicle.vehicleClass && <Badge variant="outline">{vehicle.vehicleClass.replace(/_/g, ' ')}</Badge>}
             {vehicle.tonnage != null && <Badge variant="outline" className="text-[10px]">{t('constraint.tonnage', { n: vehicle.tonnage })}</Badge>}
             {vehicle.hasTailLift && <Badge variant="outline" className="text-[10px]">{t('constraint.tailLift')}</Badge>}
             {vehicle.isSubcontractor && <Badge variant="warning">{t('inspector.subcontractor')}</Badge>}
-            {stop && trip ? (
-              <button type="button" onClick={() => onSelect({ kind: 'trip', vehicleId: vehicle.id, tripIndex: trip.index })}
-                className="tnum ml-auto text-xs text-muted-foreground hover:underline">{t('inspector.tripN', { n: trip.index + 1 })} · {t('inspector.stopN', { n: stop.seq })}</button>
-            ) : trip ? <span className="tnum ml-auto text-xs text-muted-foreground">{t('inspector.tripN', { n: trip.index + 1 })}</span> : null}
+
           </div>
+          <p data-inspector-plan-state className="mb-2 text-[11px] text-muted-foreground">{t(plan.scenarioId===scenario.id&&plan.scenarioRevision===scenario.revision?'interaction.savedPlan':'interaction.stagedPlan')}</p>
           <TabsList className="w-full">
             <TabsTrigger value="details" className="flex-1">{t('inspector.tabDetails')}</TabsTrigger>
             <TabsTrigger value="load" className="flex-1">{t('inspector.tabLoad')}</TabsTrigger>
           </TabsList>
         </div>
-        <ScrollArea className="min-h-0 flex-1">
+        <div className="min-w-0">
           <div className="space-y-3 p-3">
             <TabsContent value="details" className="mt-0 space-y-3">
-              {stop ? <StopDetail stop={stop} vehicle={vehicle} />
-                : trip && displayTrip ? <TripView planId={plan.id} trip={trip} displayTrip={displayTrip} reorderPending={reorderPending} vehicle={vehicle} currency={currency} canDrag={!solving}
-                    onSelectStop={(seq) => onSelect({ kind: 'stop', vehicleId: vehicle.id, tripIndex: trip.index, seq })}
-                    onResequence={onSetSequence ? (newOrderNos) => {
-                      // the vehicle's full manual order = each trip's stops (in their
-                      // displayed/staged order), with THIS trip set to the new order
-                      const full = vehicle.trips.flatMap((tr) => (tr.index === trip.index
-                        ? newOrderNos
-                        : (stagedSeq ? reorderTripStops(tr, stagedSeq.orderNos) : tr).stops.map((s) => s.orderNo)));
-                      onSetSequence(vehicle.id, full);
-                    } : undefined} />
-                  : <VehicleSummary vehicle={vehicle} plan={plan} onSelectTrip={(i) => onSelect({ kind: 'trip', vehicleId: vehicle.id, tripIndex: i })} />}
-              {stop && (
-                <AssignmentSection plan={plan} scenario={scenario} orderNo={stop.orderNo} currentVehicleId={vehicle.id}
+              {canEdit&&solving&&<p role="status" className="rounded border border-divider p-2 text-xs text-muted-foreground">{t('solve.reorderPaused')}</p>}
+              {manualActions}
+              {canEdit&&stop&&(!manualActions||showAutomaticActions)&&<details open={!manualActions}><summary className="cursor-pointer text-xs text-muted-foreground">{t('manual.optimizerPreferences')}</summary>
+                <AssignmentSection plan={plan} scenario={scenario} orderNo={stop.orderNo} requestId={stop.requestId} currentVehicleId={vehicle.id}
                   onPin={onPin} onUnpin={onUnpin} onForbid={onForbid} disabled={solving} />
-              )}
-              <Separator />
-              <ValidationRow plan={plan} vehicle={vehicle} />
-              {!stop && !trip && (
-                <ConstraintsEditor vehicle={vehicle}
-                  override={scenario.vehicleOverrides.find((o) => o.vehicleId === vehicle.id)}
-                  onSet={(patch) => onSetConstraint(vehicle.id, patch)} onClear={() => onClearConstraint(vehicle.id)} disabled={solving} />
-              )}
+              </details>}
               {/* Lock-and-resolve: freeze this vehicle's route; the rest re-solves around it. */}
-              {!stop && !trip && onSetSequence && onClearSequence && vehicle.trips.some((tr) => tr.stops.length > 0) && (
+              {canEdit && !vehicle.unavailable && !stop && !trip && onSetSequence && onClearSequence && vehicle.trips.some((tr) => tr.stops.length > 0) && (
                 scenario.sequences.some((q) => q.vehicleId === vehicle.id && q.locked) ? (
                   <button type="button" disabled={solving} onClick={() => onClearSequence(vehicle.id)}
                     className="flex w-full items-center justify-center gap-1.5 rounded border border-primary/50 bg-primary/5 px-2 py-1 text-[11px] font-medium text-primary hover:bg-primary/10 disabled:opacity-40">
@@ -578,19 +579,14 @@ export function Inspector({ plan, scenario, selection, onSelect, onBack, onForwa
                   </button>
                 ) : (
                   <button type="button" disabled={solving} title={t('inspector.lockRouteHint')}
-                    onClick={() => onSetSequence(vehicle.id, vehicle.trips.flatMap((tr) => tr.stops.map((s) => s.orderNo)), true)}
+                    onClick={() => onSetSequence(vehicle.id, vehicle.trips.flatMap((tr) => tr.stops.map((s) => deliveryToken(s.orderNo,s.requestId))), true)}
                     className="flex w-full items-center justify-center gap-1.5 rounded border border-divider px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent disabled:opacity-40">
                     <LockOpen className="h-3 w-3" /> {t('inspector.lockRoute')}
                   </button>
                 )
               )}
-              {overrideCount > 0 && (
-                <button type="button" onClick={onClearOverrides}
-                  className="flex w-full items-center justify-center gap-1.5 rounded border border-divider px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent">
-                  <X className="h-3 w-3" /> {t('inspector.clearOverrides')} ({overrideCount})
-                </button>
-              )}
-              {scenario.removedVehicleIds.includes(vehicle.id) ? (
+
+              {canEdit && !vehicle.unavailable && !stop && !trip && (scenario.removedVehicleIds.includes(vehicle.id) ? (
                 <button type="button" disabled={solving} onClick={() => onRestoreVehicle(vehicle.id)}
                   className="flex w-full items-center justify-center gap-1.5 rounded border border-divider px-2 py-1.5 text-xs font-medium text-muted-foreground hover:bg-accent disabled:opacity-40">
                   <RotateCcw className="h-3.5 w-3.5" /> {t('fleet.restore')}
@@ -600,19 +596,47 @@ export function Inspector({ plan, scenario, selection, onSelect, onBack, onForwa
                   className="flex w-full items-center justify-center gap-1.5 rounded border border-warning/40 px-2 py-1.5 text-xs font-medium text-warning hover:bg-warning/10 disabled:opacity-40">
                   <Ban className="h-3.5 w-3.5" /> {t('inspector.markUnavailable', { ref: vehicle.ref })}
                 </button>
+              ))}
+              {stop ? <><StopDetail stop={stop} vehicle={vehicle} /><ShipmentDetails plan={plan} requestId={stop.requestId}/></>
+                : trip && displayTrip ? <TripView planId={plan.id} trip={trip} displayTrip={displayTrip} reorderPending={canEdit && reorderPending} vehicle={vehicle} currency={currency} canDrag={canEdit && !solving}
+                    previewAllowed={JSON.stringify(plan.provenance.planningProfiles??[])===JSON.stringify(scenario.planningProfiles??[])}
+                    onSelectStop={(seq,requestId) => onSelect({ kind: 'stop', vehicleId: vehicle.id, tripIndex: trip.index, seq,requestId,planId:plan.id })}
+                    onResequence={canEdit && onSetSequence ? (newOrderNos) => {
+                      // the vehicle's full manual order = each trip's stops (in their
+                      // displayed/staged order), with THIS trip set to the new order
+                      const full = vehicle.trips.flatMap((tr) => (tr.index === trip.index
+                        ? newOrderNos
+                        : (stagedSeq ? reorderTripStops(tr, stagedSeq.orderNos,stagedSeq.requestIds) : tr).stops.map((s) => deliveryToken(s.orderNo,s.requestId))));
+                      onSetSequence(vehicle.id, full);
+                    } : undefined} />
+                  : <VehicleSummary vehicle={vehicle} plan={plan} onSelectTrip={(i) => onSelect({ kind: 'trip', vehicleId: vehicle.id, tripIndex: i })} />}
+
+              <Separator />
+              <ValidationRow plan={plan} vehicle={vehicle} />
+              {canEdit && !vehicle.unavailable && !stop && !trip && (
+                <ConstraintsEditor vehicle={vehicle} limits={plan.provenance.fleet?.vehicles.find(v=>v.id===vehicle.id)}
+                  override={scenario.vehicleOverrides.find((o) => o.vehicleId === vehicle.id)}
+                  onSet={(patch) => onSetConstraint(vehicle.id, patch)} onClear={() => onClearConstraint(vehicle.id)} disabled={solving} />
               )}
+              {canEdit && !vehicle.unavailable && overrideCount > 0 && (
+                <button type="button" onClick={onClearOverrides}
+                  className="flex w-full items-center justify-center gap-1.5 rounded border border-divider px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent">
+                  <X className="h-3 w-3" /> {t('inspector.clearOverrides')} ({overrideCount})
+                </button>
+              )}
+
             </TabsContent>
             <TabsContent value="load" className="mt-0">
               <LoadTab vehicle={vehicle} />
             </TabsContent>
           </div>
-        </ScrollArea>
+        </div>
       </Tabs>
     </Panel>
   );
 }
 
-function Panel({ children, nav }: { children: React.ReactNode; nav: { onBack: () => void; onForward: () => void; canGoBack: boolean; canGoForward: boolean } }) {
+function Panel({ children, nav }: { children: React.ReactNode; nav: { onBack: () => void; onForward: () => void; canGoBack: boolean; canGoForward: boolean;onClose?:()=>void;contextKey:string } }) {
   const t = useT();
   return (
     <div className="flex h-full flex-col bg-card">
@@ -625,10 +649,11 @@ function Panel({ children, nav }: { children: React.ReactNode; nav: { onBack: ()
           className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-30 disabled:hover:bg-transparent">
           <ArrowRight className="h-4 w-4" />
         </button>
-        <h2 className="ml-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t('inspector.title')}</h2>
+        <h2 data-inspector-heading tabIndex={-1} className="ml-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">{t('inspector.title')}</h2>
+        {nav.onClose&&<button type="button" aria-label={t('interaction.closeInspector')} title={t('interaction.closeInspector')} onClick={nav.onClose} className="ml-auto flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent"><X aria-hidden className="h-4 w-4"/></button>}
       </div>
       <Separator />
-      {children}
+      <ScrollArea key={nav.contextKey} className="min-h-0 flex-1">{children}</ScrollArea>
     </div>
   );
 }

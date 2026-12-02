@@ -57,6 +57,12 @@ test('approval fails closed for a different day/dataset, stale source, invalid b
 test('stateful copies, edits and exports retain server-owned approvals; imports cannot invent approval', async () => {
   const rows = new Map<string, Scenario>([['day1-base', scenario()]]);
   const store = { getScenario: async (_t: string, id: string) => rows.get(id),
+    tx:async(work:(client:{query:(sql:string,args:unknown[])=>Promise<unknown>})=>Promise<unknown>)=>work({query:async(sql,args)=>{
+      if(sql.startsWith('SELECT pg_advisory'))return {rows:[]};
+      if(sql.startsWith('SELECT body FROM scenarios'))return {rows:rows.has(String(args[1]))?[{body:rows.get(String(args[1]))}]:[]};
+      if(sql.startsWith('INSERT INTO scenarios')){rows.set(String(args[1]),args[2] as Scenario);return {rows:[]};}
+      throw new Error(`Unexpected scenario transaction query: ${sql}`);
+    }}),
     createScenario: async (_t: string, id: string, body: Scenario) => { rows.set(id, body); },
     updateScenario: async (_t: string, id: string, _r: number, body: Scenario) => { rows.set(id, body); return body.revision; } } as unknown as StatefulStore;
   const repo = new ScenarioRepository(store, 'test');
@@ -85,11 +91,11 @@ test('real admitted dataset loader applies checksum-bound policy before solver p
 test('real HTTP solve submission retains full-budget flag and authoritative policy snapshot', async () => {
   let submitted: unknown;
   const s = scenario();
-  const store = { ensureTenant: async () => {}, getScenario: async () => s,
+  const store = { ensureTenant: async () => {}, getScenario: async () => s,pool:{query:async()=>({rows:[]})},
     enqueueJob: async (_t: string, _k: string, _key: string, payload: unknown) => { submitted = payload; return 'job'; } } as unknown as StatefulStore;
   const app = await createStatefulApi({ store, tenantId: 'test', tenantName: 'Public' });
   try {
-    const res = await app.inject({ method: 'POST', url: '/api/scenarios/day1-base/solve', payload: { fullBudget: true, budgetSec: 600, planningPolicy: null } });
+    const res = await app.inject({ method: 'POST', url: '/api/scenarios/day1-base/solve', headers: { 'if-match': `"${s.revision}"` }, payload: { fullBudget: true, budgetSec: 600, planningPolicy: null } });
     assert.equal(res.statusCode, 202);
     assert.equal((submitted as {fullBudget: boolean}).fullBudget, true);
     assert.deepEqual((submitted as {scenario: Scenario}).scenario.planningPolicy, policy());

@@ -1,4 +1,7 @@
-import type { Comparison, DaySummary, Job, Objective, Plan, Scenario, ScenarioEdit, Trip } from '@/types';
+import type {PlanIdentity} from '../../../server/src/library-contract';
+import type { Comparison, DaySummary, Job, Objective, Plan, Scenario, ScenarioEdit, Trip, ManualPreview } from '../types';
+import type {ProfileContent,ProfileRef,ProfileRevision,ProfileKind} from '../../../server/src/planning-profile-contract';
+import type {InputUpdateIntent,InputUpdateDiff,UpdateDelivery} from '../../../server/src/input-update-contract';
 
 /* Same-origin API client. In dev, Vite proxies /api and /tiles to the backend
  * (VITE_API_ORIGIN); in production the backend serves the SPA and these paths. */
@@ -21,6 +24,7 @@ function classify(status: number): ApiErrorCode {
 }
 async function handle<T>(r: Response, url: string): Promise<T> {
   if (r.ok) return (await r.json()) as T;
+  if (r.status === 401 || r.status === 403) window.dispatchEvent(new Event('cursus:refresh-auth'));
   const code = classify(r.status);
   let serverMessage: string | undefined;
   try { serverMessage = ((await r.json()) as { error?: string }).error; } catch { /* non-JSON body */ }
@@ -31,17 +35,17 @@ function asNetworkError(e: unknown, url: string): never {
   throw new ApiError(null, 'network', `${url}: ${(e as Error).message}`);
 }
 
-async function jget<T>(url: string): Promise<T> {
+async function jget<T>(url: string, signal?:AbortSignal): Promise<T> {
   let r: Response;
-  try { r = await fetch(url); } catch (e) { asNetworkError(e, url); }
+  try { r = await fetch(url, { cache: 'no-store',signal }); } catch (e) { asNetworkError(e, url); }
   return handle<T>(r, url);
 }
-async function jsend<T>(url: string, method: string, body?: unknown): Promise<T> {
+async function jsend<T>(url: string, method: string, body?: unknown, revision?: number): Promise<T> {
   let r: Response;
   try {
     r = await fetch(url, {
       method,
-      headers: body ? { 'content-type': 'application/json' } : undefined,
+      headers: { ...(body ? { 'content-type': 'application/json' } : {}), ...(revision !== undefined ? { 'if-match': `"${revision}"` } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch (e) { asNetworkError(e, url); }
@@ -49,10 +53,44 @@ async function jsend<T>(url: string, method: string, body?: unknown): Promise<T>
 }
 
 export const api = {
+  transferDestinations:()=>jget<import('../../../server/src/integration-contract').DestinationSummary[]>('/api/handoff/destinations'),
+  transfers:(id:string)=>jget<{intents:import('../../../server/src/integration-contract').TransferSummary[];heads:{destinationId:string;version:number;currentIntentId:string|null;acceptedIntentId:string|null}[]}>(`/api/plans/${encodeURIComponent(id)}/transfers`),
+  queueTransfer:(id:string,revision:number,command:unknown)=>jsend<import('../../../server/src/integration-contract').TransferSummary>(`/api/plans/${encodeURIComponent(id)}/transfers/${(command as {operation:string}).operation}`,'POST',command,revision),
+  retryTransfer:(id:string,mode:'retry'|'lookup')=>jsend(`/api/handoff/${encodeURIComponent(id)}/retry`,'POST',{mode}),
+  profiles:()=>jget<ProfileRevision[]>('/api/profiles'),
+  profileTemplate:(planId:string,kind:ProfileKind)=>jget<ProfileContent>(`/api/profiles/template?planId=${encodeURIComponent(planId)}&kind=${kind}`),
+  proposeProfile:(content:ProfileContent,version:number,id?:string)=>jsend<ProfileRef&{version:number}>(id?`/api/profiles/${encodeURIComponent(id)}/revisions`:'/api/profiles','POST',{content},version),
+  activateProfile:(id:string,revision:number,version:number)=>jsend<ProfileRef&{version:number}>(`/api/profiles/${encodeURIComponent(id)}/activate`,'POST',{revision},version),
+  profileChangePreview:(scenario:Scenario,intent:import('../../../server/src/profile-change-contract').ProfileChangeIntent)=>jsend<import('../../../server/src/profile-change-contract').ProfileChangePreview>(`/api/scenarios/${encodeURIComponent(scenario.id)}/profile-change-preview`,'POST',intent,scenario.revision),
+  profileChangeApply:(scenario:Scenario,intent:import('../../../server/src/profile-change-contract').ProfileChangeIntent,previewSha256:string)=>jsend<{scenario:Scenario;plan:Plan}>(`/api/scenarios/${encodeURIComponent(scenario.id)}/profile-change-apply`,'POST',{intent,previewSha256,confirm:true},scenario.revision),
+  bindProfiles:(scenario:Scenario,profiles:ProfileRef[])=>jsend<Scenario>(`/api/scenarios/${encodeURIComponent(scenario.id)}/profiles`,'POST',{profiles},scenario.revision),
+  selectPlan:(id:string,revision:number,planId:string,selectionVersion:number,acknowledgeIncomplete=false)=>jsend<Scenario>(`/api/scenarios/${encodeURIComponent(id)}/select-plan`,'POST',{planId,selectionVersion,acknowledgeIncomplete},revision),
+  manualContext:(id:string)=>jget<import('../types').ManualContext>(`/api/plans/${encodeURIComponent(id)}/manual-context`),
+  manualPreview:(id:string,revision:number,intent:import('../types').ManualIntent)=>jsend<import('../types').ManualPreview>(`/api/scenarios/${encodeURIComponent(id)}/manual-preview`,'POST',intent,revision),
+  placements:(id:string,revision:number,body:{parentPlanId:string;datasetSha256:string;requestId:number})=>jsend<import('../types').PlacementSuggestions>(`/api/scenarios/${encodeURIComponent(id)}/placements`,'POST',body,revision),
+  inputUpdateOptions:(scenarioId:string,planId:string,datasetId?:string,dayId?:string)=>jget<InputUpdateOptions>(`/api/scenarios/${encodeURIComponent(scenarioId)}/input-update-options?${new URLSearchParams({planId,...(datasetId&&dayId?{datasetId,dayId}:{})})}`),
+  inputUpdatePreview:(scenario:Scenario,intent:InputUpdateIntent)=>jsend<InputUpdatePreview>(`/api/scenarios/${encodeURIComponent(scenario.id)}/input-update-preview`,'POST',intent,scenario.revision),
+  inputUpdateApply:(scenario:Scenario,intent:InputUpdateIntent,previewSha256:string)=>jsend<Plan>(`/api/scenarios/${encodeURIComponent(scenario.id)}/input-update-apply`,'POST',{intent,previewSha256,acknowledgeSupersession:true},scenario.revision),
+  manualApply:(id:string,revision:number,intent:import('../types').ManualIntent)=>jsend<Plan>(`/api/scenarios/${encodeURIComponent(id)}/manual-plan`,'POST',intent,revision),
+  approvedHandoff: async (id: string, revision: number) => {
+    const value = await jget<{ handoff?: { status: string; planId: string; scenarioRevision: number; planSha256: string; checkedAt: string;
+      approval?: { workflowVersion: number } } } & Record<string, unknown>>(`/api/plans/${encodeURIComponent(id)}/handoff.json?approval=required`);
+    const receipt = value?.handoff;
+    // An old backend might ignore the query. Never label that reply Approved.
+    if (!receipt || receipt.status !== 'Approved' || receipt.planId !== id || receipt.scenarioRevision !== revision
+      || !/^[a-f0-9]{64}$/.test(receipt.planSha256) || !Number.isFinite(Date.parse(receipt.checkedAt))
+      || !Number.isSafeInteger(receipt.approval?.workflowVersion) || Number(receipt.approval?.workflowVersion) < 1)
+      throw new ApiError(409, 'bad_request', 'Missing or mismatched approved handoff receipt.');
+    return value;
+  },
+  planWorkflow: (id: string) => jget<import('../../../server/src/workflow-contract').Workflow>(`/api/plans/${id}/workflow`),
+  transitionPlan: (id: string, action: 'review' | 'approve', version: number, revision: number, acknowledgeExceptions: boolean) =>
+    jsend<import('../../../server/src/workflow-contract').Workflow>(`/api/plans/${id}/${action}`, 'POST', { version, revision, acknowledgeExceptions }),
   days: () => jget<DaySummary[]>('/api/days'),
   plan: (id: string) => jget<Plan>(`/api/plans/${id}`),
+  planSnapshot:(id:string)=>jget<Plan>(`/api/plans/${encodeURIComponent(id)}?geometry=stored`),
   /** Recompute one vehicle trip under a proposed stop order (no re-solve). */
-  evaluateTrip: (planId: string, body: { vehicleId: number; tripIndex: number; startSec: number; reloadSecAfter: number; orderNos: string[] }) =>
+  evaluateTrip: (planId: string, body: { vehicleId: number; tripIndex: number; startSec: number; reloadSecAfter: number; orderNos: string[];requestIds?:number[] }) =>
     jsend<{ trip: Trip }>(`/api/plans/${planId}/evaluate`, 'POST', body),
   scenario: (id: string) => jget<Scenario & { ordersInScope: number; vehicleCount: number; isoDate: string }>(`/api/scenarios/${id}`),
 
@@ -63,33 +101,37 @@ export const api = {
     jsend<Scenario>('/api/scenarios', 'POST', { from, removeVehicleId, label }),
 
   /** Apply a manual override; the backend forks a copy from a base scenario. */
-  editScenario: (id: string, edit: ScenarioEdit, label?: string) =>
-    jsend<Scenario>(`/api/scenarios/${id}/edit`, 'POST', { edit, label }),
+  costReview: (id:string,signal?:AbortSignal)=>jget<import('../../../server/src/cost-review-contract').CostReview>(`/api/plans/${id}/cost-breakdown`,signal),
+  undoInstruction: (id:string,revision:number,body:import('../../../server/src/change-review-contract').UndoInstruction) =>
+    jsend<Scenario>(`/api/scenarios/${id}/undo-instruction`, 'POST', body, revision),
+  editScenario: (id: string, revision: number, edit: ScenarioEdit, label?: string) =>
+    jsend<Scenario>(`/api/scenarios/${id}/edit`, 'POST', { edit, label }, revision),
 
   /** Apply several overrides at once (bulk actions); forks + persists once. */
-  editScenarioBatch: (id: string, edits: ScenarioEdit[], label?: string) =>
-    jsend<Scenario>(`/api/scenarios/${id}/edits`, 'POST', { edits, ...(label ? { label } : {}) }),
+  editScenarioBatch: (id: string, revision: number, edits: ScenarioEdit[], label?: string) =>
+    jsend<Scenario>(`/api/scenarios/${id}/edits`, 'POST', { edits, ...(label ? { label } : {}) }, revision),
 
-  solve: (scenarioId: string, budgetSec?: number, objective?: Objective, fullBudget?: boolean) =>
+  solve: (scenarioId: string, revision: number, budgetSec?: number, objective?: Objective, fullBudget?: boolean,referencePlanId?:string) =>
     jsend<{ jobId: string; scenarioId: string; scenarioRevision: number; budgetSec: number; objective: Objective }>(
-      `/api/scenarios/${scenarioId}/solve`, 'POST', { ...(budgetSec ? { budgetSec } : {}), ...(objective ? { objective } : {}), ...(fullBudget ? { fullBudget: true } : {}) }),
+      `/api/scenarios/${scenarioId}/solve`, 'POST', { ...(budgetSec ? { budgetSec } : {}), ...(objective ? { objective } : {}), ...(fullBudget ? { fullBudget: true } : {}),...(referencePlanId?{referencePlanId}:{}) }, revision),
 
   exportCsvUrl: (planId: string) => `/api/plans/${planId}/export.csv`,
   routeSheetUrl: (planId: string) => `/api/plans/${planId}/routesheet.html`,
   routesCsvUrl: (planId: string) => `/api/plans/${planId}/routes.csv`,
   handoffJsonUrl: (planId: string) => `/api/plans/${planId}/handoff.json`,
 
-  plans: (day?: string) => jget<PlanSummary[]>(`/api/plans${day ? `?day=${day}` : ''}`),
+  plans: (day?: string,signal?:AbortSignal) => jget<PlanSummary[]>(`/api/plans${day ? `?day=${encodeURIComponent(day)}` : ''}`,signal),
 
-  job: (id: string) => jget<Job>(`/api/jobs/${id}`),
+  job: async (id: string,signal?:AbortSignal) => {const job=await jget<Job>(`/api/jobs/${id}`,signal);return String(job.status)==='queued'?{...job,status:'pending' as const}:job;},
+  activeJobs:()=>jget<Array<{id:string;scenarioId:string;dayId:string|null;referencePlanId:string|null;status:Job['status'];elapsedSec:number}>>('/api/jobs/active'),
   cancelJob: (id: string) => jsend<{ cancelled: boolean; status: string }>(`/api/jobs/${id}`, 'DELETE'),
 
   compare: (base: string, revised: string) => jget<Comparison>(`/api/compare?base=${base}&revised=${revised}`),
 
   // ---- What-if scenario workspace ----
-  scenariosForDay: (day: string) => jget<ScenarioSummary[]>(`/api/scenarios?day=${day}`),
-  renameScenario: (id: string, label: string) => jsend<Scenario>(`/api/scenarios/${id}/rename`, 'POST', { label }),
-  deleteScenario: (id: string) => jsend<{ deleted: boolean }>(`/api/scenarios/${id}`, 'DELETE'),
+  scenariosForDay: (day: string,signal?:AbortSignal) => jget<ScenarioSummary[]>(`/api/scenarios?day=${encodeURIComponent(day)}`,signal),
+  renameScenario: (id: string, revision: number, label: string) => jsend<Scenario>(`/api/scenarios/${id}/rename`, 'POST', { label }, revision),
+  deleteScenario: (id: string, revision: number) => jsend<{ deleted: boolean }>(`/api/scenarios/${id}`, 'DELETE', undefined, revision),
   exportScenario: (id: string) => jget<ScenarioExport>(`/api/scenarios/${id}/export`),
   importScenario: (bundle: unknown) => jsend<Scenario>('/api/scenarios/import', 'POST', bundle),
 
@@ -127,17 +169,31 @@ export const api = {
 };
 
 export interface ScenarioExport {
-  otto_scenario: 1; day: string; label: string;
+  otto_scenario: 1|2; day: string; label: string;
   edits: { removedVehicleIds: number[]; pins: unknown[]; forbids: unknown[]; vehicleOverrides: unknown[]; sequences: unknown[] };
 }
 
 export interface ScenarioSummary {
+  createdAt?:string;latestResult?:PlanSummary|null;selectedResult?:PlanSummary|null;
+  supersededBy?:Scenario['supersededBy'];inputUpdate?:Scenario['inputUpdate'];
   id: string; label: string; kind: 'base' | 'copy'; revision: number; changesCount: number;
   latest: {
     planId: string; createdAt: string;
     servedOrders: number; totalOrders: number; vehiclesUsed: number; totalDistanceKm: number;
     unassigned: number; cost: number | null; currency: string | null;
   } | null;
+}
+
+export interface InputUpdateOptions {
+ choices:{datasetId:string;dayId:string;label:string;sha256:string}[];
+ scope:{id:string;label:string;revision:number}[];
+ before?:UpdateDelivery[];after?:UpdateDelivery[];suggested?:{from:number;to:number}[];
+ lockedVehicleIds?:number[];manualRequestIds?:number[];requiredProfiles?:ProfileKind[];
+ profiles?:ProfileRevision[];profileTemplates?:Record<ProfileKind,ProfileContent|null>;
+ exceptions?:{orderNo:string;reason:string}[];
+}
+export interface InputUpdatePreview extends ManualPreview {
+ previewSha256:string;diff:InputUpdateDiff;archivedWorkspaces:{id:string;label:string}[];approval:'Draft';
 }
 
 export interface DatasetSummary {
@@ -181,6 +237,7 @@ export interface ImportSummary {
   scope: { rawOrderLines: number; inScopeHungarian: number; day1: number; day2: number };
 }
 export interface PlanSummary {
+  identity?:PlanIdentity;
   id: string; scenarioId: string; day: string | null; label: string;
   source: 'saved' | 'live' | 'sample'; createdAt: string; termination: string;
   servedOrders: number; totalOrders: number; vehiclesUsed: number; totalDistanceKm: number;
@@ -202,6 +259,16 @@ export interface RawSample { label: string; headers: string[]; rows: string[][];
 export interface CanonicalSample { fields: string[]; rows: Record<string, unknown>[]; count: number; sha256: string | null }
 
 /** Poll a job to a terminal state, reporting each tick. Honors an AbortSignal. */
+/** Stop both in-flight requests and between-poll waits on navigation/cancel. */
+function pollDelay(ms:number,signal?:AbortSignal):Promise<void>{
+ return new Promise((resolve,reject)=>{
+  const abort=()=>{clearTimeout(timer);signal?.removeEventListener('abort',abort);reject(new DOMException('aborted','AbortError'));};
+  const timer=setTimeout(()=>{signal?.removeEventListener('abort',abort);resolve();},ms);
+  if(signal?.aborted){abort();return;}
+  signal?.addEventListener('abort',abort,{once:true});
+ });
+}
+
 export async function pollJob(
   jobId: string,
   onTick: (job: Job) => void,
@@ -214,16 +281,17 @@ export async function pollJob(
     if (opts.signal?.aborted) throw new DOMException('aborted', 'AbortError');
     let job: Job;
     try {
-      job = await api.job(jobId);
+      job = await api.job(jobId,opts.signal);
       failures = 0;
     } catch (e) {
+      if(opts.signal?.aborted)throw new DOMException('aborted','AbortError');
       // A network blip or a transient 5xx shouldn't kill the whole solve view.
       if (++failures > maxTransientFailures) throw e;
-      await new Promise((res) => setTimeout(res, interval));
+      await pollDelay(interval,opts.signal);
       continue;
     }
     onTick(job);
     if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') return job;
-    await new Promise((res) => setTimeout(res, interval));
+    await pollDelay(interval,opts.signal);
   }
 }

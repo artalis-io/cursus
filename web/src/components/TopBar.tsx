@@ -1,13 +1,15 @@
-import { useContext, useEffect, useRef, useState } from 'react';
-import { Play, RotateCcw, Download, Loader2, Repeat, GitCompareArrows, Database, History, Settings2, X, ChevronDown, FileText, FileSpreadsheet, FileJson, SlidersHorizontal, CalendarRange, AlertTriangle, GitBranch, HelpCircle } from 'lucide-react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Play, RotateCcw, Loader2, Repeat, GitCompareArrows, Database, History, Settings2, X, FileText, FileSpreadsheet, FileJson, SlidersHorizontal, CalendarRange, AlertTriangle, GitBranch, HelpCircle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { api } from '@/lib/api';
+import { api, ApiError } from '@/lib/api';
 import { useI18n, useT } from '@/i18n';
 import type { DaySummary, Objective, Plan, Scenario } from '@/types';
 import type { JobView } from '@/App';
-import { WorkspaceNameContext } from '@/workspace';
+import { WorkspaceNameContext,SolveLimitsContext } from '@/workspace';
+import { usePermission, RoleContext, PermissionsContext } from '@/permissions';
+import {WorkspaceNavigation,WorkspaceMenu,WorkspaceMenuItem,useAnchoredPanel,type WorkspaceCommand} from '@/components/WorkspaceNavigation';
 
 /* Localize the planning-day label from its ISO date (e.g. "kedd, 2026. május 6."
  * in Hungarian) rather than using the backend's fixed English label. */
@@ -21,6 +23,7 @@ function fmtDay(iso: string, lang: string): string {
  * that closes on outside click. Avoids pulling in a dropdown primitive. */
 function Popover({ open, onClose, align = 'right', children }: { open: boolean; onClose: () => void; align?: 'left' | 'right'; children: React.ReactNode }) {
   const panel = useRef<HTMLDivElement>(null);
+  useAnchoredPanel(open,panel);
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
@@ -33,31 +36,52 @@ function Popover({ open, onClose, align = 'right', children }: { open: boolean; 
   }, [open, onClose]);
   if (!open) return null;
   return (
-    <div ref={panel} role="menu" className={`absolute top-full z-50 mt-1.5 ${align === 'right' ? 'right-0' : 'left-0'} min-w-[220px] rounded-md border border-divider bg-card p-2 text-foreground shadow-lg`}>
+    <div ref={panel} role="menu" className={`absolute top-full z-50 mt-1.5 ${align === 'right' ? 'right-0' : 'left-0'} max-h-[65vh] min-w-[220px] max-w-[calc(100vw-2rem)] overflow-y-auto rounded-md border border-divider bg-card p-2 text-foreground shadow-lg`}>
       {children}
     </div>
   );
 }
 
 export function TopBar({
-  days, dayId, onDayChange, scenario, plan, job, solving,
+  days, dayId, onDayChange, scenario, plan, job, solving, cancelling=false, backgroundActive=false, exportPending = false,
   objective, onObjectiveChange, budgetSec, onBudgetChange, fullBudget, onFullBudgetChange, changesCount, dirty,
   onOptimize, onCancel, onReset, onOpenChanges, showCompare, onCompare, onOpenImport, onOpenHistory, onOpenWeek, onOpenIssues, issuesCount, onOpenScenarios, onOpenHelp,
+  onOpenProfiles,onOpenHandoff,onOpenInputUpdates,onOpenReview,
 }: {
   days: DaySummary[]; dayId: string; onDayChange: (id: string) => void;
-  scenario: Scenario; plan: Plan; job: JobView | null; solving: boolean;
+  scenario: Scenario; plan: Plan; job: JobView | null; solving: boolean; cancelling?:boolean; backgroundActive?:boolean;
+  exportPending?: boolean;
   objective: Objective; onObjectiveChange: (o: Objective) => void;
   budgetSec: number; onBudgetChange: (n: number) => void; fullBudget: boolean; onFullBudgetChange: (b: boolean) => void; changesCount: number; dirty: boolean;
   onOptimize: () => void; onCancel: () => void; onReset: () => void; onOpenChanges: () => void;
   showCompare: boolean; onCompare: () => void; onOpenImport: () => void; onOpenHistory: () => void; onOpenWeek: () => void;
   onOpenIssues: () => void; issuesCount: number; onOpenScenarios: () => void; onOpenHelp: () => void;
+  onOpenReview:()=>void;
+  onOpenProfiles?:()=>void;
+  onOpenHandoff?:()=>void;
+  onOpenInputUpdates?:()=>void;
 }) {
   const { lang, setLang } = useI18n();
   const t = useT();
+  const canEdit = usePermission('optimization.submit');
+  const role = useContext(RoleContext), permissions = useContext(PermissionsContext);
+  const canCancel = usePermission('optimization.cancel');
+  const {maxSeconds}=useContext(SolveLimitsContext);
+  const shownBudget=Math.min(budgetSec,maxSeconds,600);
+  const isReplan = scenario.kind === 'copy';
+  const progress=cancelling?t('solve.cancelling'):job?.status==='pending'||!job?t(job?.id?'solve.queued':'solve.submitting'):isReplan?t('topbar.replanning'):t('topbar.optimizing');
+  const progressLabel=`${progress} · ${(job?.elapsedSec??0).toFixed(0)}s`;
   const workspaceName = useContext(WorkspaceNameContext);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
-  const isReplan = scenario.kind === 'copy';
+  const [exportError, setExportError] = useState('');
+  const [exportBusy, setExportBusy] = useState(false);
+  const exportGeneration = useRef(0);
+  useLayoutEffect(() => {
+    const generation = ++exportGeneration.current;
+    setExportError(''); setExportBusy(false); setExportOpen(false);
+    return () => { exportGeneration.current = generation + 1; };
+  }, [plan.id, exportPending]);
   const termOk = plan.provenance.termination === 'OK';
   const invalid = !plan.provenance.validation.valid;
 
@@ -66,9 +90,51 @@ export function TopBar({
     a.href = url; a.download = ''; a.click();
   }
   function openRouteSheets() { window.open(api.routeSheetUrl(plan.id), '_blank', 'noopener'); }
+  async function downloadApproved() {
+    if (exportPending) return;
+    const generation = exportGeneration.current;
+    setExportBusy(true); setExportError('');
+    try {
+      const document = await api.approvedHandoff(plan.id, plan.scenarioRevision);
+      if (generation !== exportGeneration.current) return;
+      const url = URL.createObjectURL(new Blob([JSON.stringify(document, null, 2)], { type: 'application/json' }));
+      const anchor = window.document.createElement('a');
+      anchor.href = url; anchor.download = `cursus-${plan.id.replace(/[^a-zA-Z0-9_-]/g, '_')}-approved.json`; anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setExportOpen(false);
+    } catch (error) {
+      if (generation === exportGeneration.current) setExportError(t(error instanceof ApiError && error.status === 409 ? 'export.notApproved' : 'export.failed'));
+    } finally { if (generation === exportGeneration.current) setExportBusy(false); }
+  }
 
+  const icon=(Icon:typeof Database)=><Icon className="h-4 w-4"/>;
+  const prepare:WorkspaceCommand[]=[{label:t('topbar.data'),onSelect:onOpenImport,icon:icon(Database)},
+    ...(onOpenProfiles?[{label:t('nav.profiles'),onSelect:onOpenProfiles,icon:icon(SlidersHorizontal)}]:[]),
+    ...(onOpenInputUpdates?[{label:t('nav.inputUpdates'),onSelect:onOpenInputUpdates,disabled:solving||dirty,icon:icon(Repeat)}]:[])];
+  const planning:WorkspaceCommand[]=[{label:t('topbar.issues'),onSelect:onOpenIssues,count:issuesCount,icon:icon(AlertTriangle)},
+    ...(changesCount>0?[{label:t('topbar.changes'),onSelect:onOpenChanges,count:changesCount,icon:icon(SlidersHorizontal)}]:[]),
+    ...(showCompare?[{label:t('topbar.compare'),onSelect:onCompare,disabled:solving,icon:icon(GitCompareArrows)}]:[]),
+    ...(canEdit&&isReplan?[{label:t('topbar.reset'),onSelect:onReset,disabled:solving,icon:icon(RotateCcw)}]:[])];
+  const library:WorkspaceCommand[]=[{label:t('topbar.scenarios'),onSelect:onOpenScenarios,icon:icon(GitBranch)},
+    {label:t('topbar.plans'),onSelect:onOpenHistory,icon:icon(History)},{label:t('topbar.week'),onSelect:onOpenWeek,icon:icon(CalendarRange)}];
+  const review=<WorkspaceMenu label={t('nav.review')} open={exportOpen} onOpenChange={setExportOpen} disabled={exportPending}>
+    <WorkspaceMenuItem label={t('nav.approval')} onSelect={onOpenReview} icon={<FileText className="h-4 w-4"/>}/>
+    {onOpenHandoff&&<WorkspaceMenuItem label={t('nav.handoff')} onSelect={onOpenHandoff} icon={<FileJson className="h-4 w-4"/>}/>}
+            <div className="space-y-0.5">
+              <div className="px-2 pb-0.5 pt-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{t('export.forDrivers')}</div>
+              <MenuItem icon={<FileText className="h-4 w-4" />} label={t('export.routesheet')} onClick={() => { setExportOpen(false); openRouteSheets(); }} />
+              <MenuItem icon={<FileSpreadsheet className="h-4 w-4" />} label={t('export.csv')} onClick={() => { setExportOpen(false); downloadUrl(api.exportCsvUrl(plan.id)); }} />
+              <div className="px-2 pb-0.5 pt-1.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{t('export.handoffGroup')}</div>
+              <MenuItem icon={<FileSpreadsheet className="h-4 w-4" />} label={t('export.routes')} onClick={() => { setExportOpen(false); downloadUrl(api.routesCsvUrl(plan.id)); }} />
+              <MenuItem icon={<FileJson className="h-4 w-4" />} label={t('export.handoff')} onClick={() => { setExportOpen(false); downloadUrl(api.handoffJsonUrl(plan.id)); }} />
+              <WorkspaceMenuItem label={t('export.approved')} icon={<FileJson className="h-4 w-4"/>} disabled={exportBusy} closeOnSelect={false} onSelect={()=>void downloadApproved()}/>
+              <p className="max-w-[280px] px-2 py-1 text-xs text-muted-foreground">{t('export.statusNote')}</p>
+              {exportError && <p role="alert" className="max-w-[280px] px-2 py-1 text-xs text-destructive">{exportError}</p>}
+            </div>
+  </WorkspaceMenu>;
   return (
-    <header className="flex h-14 shrink-0 items-center gap-4 bg-graphite px-4 text-graphite-foreground">
+    <header className="shrink-0 bg-graphite px-4 text-graphite-foreground">
+      <div className="flex min-h-12 min-w-0 flex-wrap items-center gap-2 py-1.5">
       <div className="flex shrink-0 items-baseline gap-2">
         <span className="text-lg font-bold tracking-tight">Cursus</span>
         {workspaceName ? <div role="group" aria-label={t('workspace.current')} className="flex min-w-0 items-baseline gap-2">
@@ -76,8 +142,6 @@ export function TopBar({
           <span title={workspaceName} className="max-w-[120px] truncate text-sm font-medium text-graphite-foreground/80 sm:max-w-[180px]">{workspaceName}</span>
         </div> : <span className="text-sm font-medium text-graphite-muted">{t('brand.sub')}</span>}
       </div>
-
-      <div className="mx-1 h-6 w-px bg-white/10" />
 
       <div className="flex items-center rounded-md border border-white/15 bg-white/5 p-0.5" role="group" aria-label={t('lang.switch')}>
         {(['en', 'hu'] as const).map((l) => (
@@ -89,8 +153,8 @@ export function TopBar({
         ))}
       </div>
 
-      <div className="w-64">
-        <Select value={dayId} onValueChange={onDayChange} disabled={solving}>
+      <div className="w-full min-w-0 max-w-full sm:w-[230px] xl:max-w-[300px] xl:flex-1">
+        <Select value={dayId} onValueChange={onDayChange}>
           <SelectTrigger className="h-8 border-white/15 bg-white/5 text-graphite-foreground">
             <SelectValue placeholder={t('topbar.selectDay')} />
           </SelectTrigger>
@@ -98,6 +162,7 @@ export function TopBar({
             {days.map((d) => (
               <SelectItem key={d.id} value={d.id}>
                 {fmtDay(d.isoDate, lang)} · {t('topbar.ordersSuffix', { n: d.orders ?? '—' })}
+                {d.archived?` · ${lang==='hu'?'archivált':'archived'}`:d.datasetLabel?` · ${d.datasetLabel}`:''}
               </SelectItem>
             ))}
           </SelectContent>
@@ -105,7 +170,7 @@ export function TopBar({
       </div>
 
       {isReplan ? (
-        <Badge variant="warning" title="Editable scenario (baseline preserved)">
+        <Badge variant="warning" className="max-w-full min-w-0 truncate sm:max-w-[140px]" title={scenario.label}>
           {scenario.label}{changesCount > 0 ? ` · ${t('topbar.editsN', { n: changesCount })}` : ''}
         </Badge>
       ) : (
@@ -115,33 +180,14 @@ export function TopBar({
       )}
       {isReplan && invalid && <Badge variant="destructive">{t('topbar.invalid')}</Badge>}
 
-      <div className="ml-auto flex items-center gap-1.5">
-        {/* Navigation / panels: icon-only toolbar (labels via tooltip + aria-label) */}
-        <div className="flex items-center gap-1">
-          <IconButton onClick={onOpenIssues} label={t('topbar.issues')} warn={issuesCount > 0} count={issuesCount}><AlertTriangle className="h-4 w-4" /></IconButton>
-          <IconButton onClick={onOpenScenarios} label={t('topbar.scenarios')}><GitBranch className="h-4 w-4" /></IconButton>
-          <IconButton onClick={onOpenWeek} label={t('topbar.week')}><CalendarRange className="h-4 w-4" /></IconButton>
-          <IconButton onClick={onOpenHistory} label={t('topbar.plans')}><History className="h-4 w-4" /></IconButton>
-          <IconButton onClick={onOpenImport} label={t('topbar.data')}><Database className="h-4 w-4" /></IconButton>
-          <IconButton onClick={onOpenHelp} label={t('help.title')}><HelpCircle className="h-4 w-4" /></IconButton>
-        </div>
-
-        <div className="h-6 w-px bg-white/10" />
-
-        {changesCount > 0 && (
-          <Button variant="graphite" size="sm" className={`border ${dirty ? 'border-warning/60 text-warning' : 'border-white/15'}`} onClick={onOpenChanges}>
-            <SlidersHorizontal className="h-4 w-4" /> {t('topbar.changes')} <span className="tnum rounded bg-white/15 px-1 text-[10px]">{changesCount}</span>
-          </Button>
-        )}
-        {showCompare && (
-          <IconButton onClick={onCompare} disabled={solving} label={t('topbar.compare')}><GitCompareArrows className="h-4 w-4" /></IconButton>
-        )}
-        {isReplan && (
-          <IconButton onClick={onReset} disabled={solving} label={t('topbar.reset')}><RotateCcw className="h-4 w-4" /></IconButton>
-        )}
-
+        <Button type="button" variant="graphite" size="sm" className="shrink-0 border border-white/15" onClick={onOpenHelp} aria-label={t('help.title')}><HelpCircle aria-hidden className="h-4 w-4"/>{t('nav.help')}</Button>
+        <WorkspaceNavigation prepare={prepare} planning={planning} library={library} review={review} contextKey={`${plan.id}/${scenario.id}/${role}/${permissions?.join(',')}/${exportPending}`} pending={exportPending} issuesCount={issuesCount}/>
+        <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1.5">
+        {changesCount>0&&<Button type="button" variant="graphite" size="sm" className="max-w-[120px] border border-warning/60 text-warning" title={t('status.changes',{n:changesCount})} onClick={onOpenChanges}>
+          <span className="truncate">{t('topbar.changes')} ({changesCount})</span>
+        </Button>}
         {/* Solve settings (objective + time budget) */}
-        <div className="relative">
+        {canEdit && <div className="relative">
           <Button variant="graphite" size="icon" className="h-8 w-8 border border-white/15" title={t('topbar.settings')} aria-label={t('topbar.settings')}
             onClick={() => setSettingsOpen((o) => !o)} disabled={solving}>
             <Settings2 className="h-4 w-4" />
@@ -161,10 +207,22 @@ export function TopBar({
                 </div>
               </div>
               <div>
-                <div className="mb-1 flex items-baseline justify-between text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                  <span>{t('topbar.budget')}</span><span className="tnum text-foreground">{budgetSec}s</span>
+                <div role="radiogroup" aria-label={t('solve.presets')} className="mb-3 grid grid-cols-3 gap-1" onKeyDown={event=>{
+                  if(!['ArrowRight','ArrowLeft','ArrowUp','ArrowDown','Home','End'].includes(event.key))return;
+                  event.preventDefault();const items=Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="radio"]:not(:disabled)'));if(!items.length)return;
+                  const index=items.indexOf(event.target as HTMLButtonElement),next=event.key==='Home'?0:event.key==='End'?items.length-1:(index+(['ArrowRight','ArrowDown'].includes(event.key)?1:-1)+items.length)%items.length;
+                  items[next].click();items[next].focus();
+                }}>
+                  {([{id:'quick',seconds:30},{id:'standard',seconds:240},{id:'thorough',seconds:600}] as const).map(preset=><button key={preset.id} type="button" role="radio" tabIndex={shownBudget===preset.seconds||![30,240,600].includes(shownBudget)&&preset.id==='quick'?0:-1} aria-checked={shownBudget===preset.seconds} disabled={preset.seconds>maxSeconds}
+                    onClick={()=>onBudgetChange(preset.seconds)} className={`rounded border px-2 py-1.5 text-xs disabled:opacity-40 ${shownBudget===preset.seconds?'border-primary bg-primary/10':'border-divider hover:bg-accent'}`}>
+                    <span className="block font-medium">{t(`solve.${preset.id}`)}</span><span>{preset.seconds<60?`${preset.seconds}s`:`${preset.seconds/60} min`}</span>
+                  </button>)}
                 </div>
-                <input type="range" min={15} max={240} step={5} value={budgetSec}
+                <p className="mb-2 max-w-[290px] text-xs text-muted-foreground">{t('solve.budgetHint')}</p>
+                <div className="mb-1 flex items-baseline justify-between text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  <span>{![30,240,600].includes(shownBudget)?`${t('solve.custom')} · `:''}{t('topbar.budget')}</span><span className="tnum text-foreground">{shownBudget}s</span>
+                </div>
+                <input aria-label={t('topbar.budget')} type="range" min={Math.min(15,maxSeconds)} max={Math.min(600,maxSeconds)} step={1} value={shownBudget}
                   onChange={(e) => onBudgetChange(Number(e.target.value))} className="w-full accent-[var(--primary)]" />
               </div>
               <label className="flex cursor-pointer items-start gap-2 text-xs">
@@ -176,71 +234,33 @@ export function TopBar({
               </label>
             </div>
           </Popover>
-        </div>
+        </div>}
 
         {/* Keep this footprint constant: conditionally inserting Cancel and
             allowing the timer label to grow used to shift the entire toolbar. */}
-        <div className="flex w-[190px] shrink-0 items-center gap-1.5">
+        {canEdit||solving&&canCancel ? <div className="flex w-[190px] shrink-0 items-center gap-1.5">
           {solving ? (
-            <Button variant="default" size="sm" disabled className="w-[152px] shrink-0 overflow-hidden">
-              <Loader2 className="h-4 w-4 animate-spin" /> {isReplan ? t('topbar.replanning') : t('topbar.optimizing')} {job ? `${job.elapsedSec.toFixed(0)}s` : ''}
+            <Button variant="default" size="sm" disabled title={progressLabel} aria-label={progressLabel} className="w-[124px] shrink-0 overflow-hidden">
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin" /><span role="status" className="min-w-0 truncate" title={t('solve.elapsedHint')}><span className="sr-only">{progress}</span><span aria-hidden="true" className="flex min-w-0 items-center gap-1"><span className="truncate">{progress}</span><span className="shrink-0">{(job?.elapsedSec??0).toFixed(0)}s</span></span></span>
             </Button>
           ) : (
-            <Button variant="default" size="sm" onClick={onOptimize} className={`w-[152px] shrink-0 ${dirty ? 'ring-2 ring-warning/60' : ''}`}>
+            <Button variant="default" size="sm" disabled={backgroundActive} title={backgroundActive?t('solve.background'):undefined} onClick={onOptimize} className={`w-[124px] shrink-0 ${dirty ? 'ring-2 ring-warning/60' : ''}`}>
               {isReplan ? <Repeat className="h-4 w-4" /> : <Play className="h-4 w-4" />} {isReplan ? t('topbar.replan') : t('topbar.optimize')}
             </Button>
           )}
-          <Button variant="graphite" size="icon" aria-label={t('topbar.cancel')} onClick={onCancel} title={t('topbar.cancel')}
-            disabled={!solving} aria-hidden={!solving}
-            className={`h-8 w-8 shrink-0 border border-white/15 ${solving ? '' : 'invisible'}`}>
-            <X className="h-4 w-4" />
-          </Button>
-        </div>
+          {canCancel && <Button variant="graphite" size="icon" aria-label={t('topbar.cancel')} onClick={onCancel} title={t('topbar.cancel')}
+            disabled={!solving||!job?.id||cancelling} aria-hidden={!solving}
+            className={`h-8 w-[60px] shrink-0 gap-1 border border-white/15 ${solving ? '' : 'invisible'}`}>
+            <X className="h-3 w-3 shrink-0" /><span className="text-[10px]">{t('solve.stop')}</span>
+          </Button>}
+        </div> : <span className="px-2 text-xs text-graphite-foreground/80">{t('account.readOnly')}</span>}
 
-        {/* Export menu */}
-        <div className="relative">
-          <Button variant="graphite" size="sm" className="border border-white/15" onClick={() => setExportOpen((o) => !o)} title={t('topbar.export')} aria-label={t('topbar.export')}>
-            <Download className="h-4 w-4" /> <ChevronDown className="h-3 w-3 opacity-70" />
-          </Button>
-          <Popover open={exportOpen} onClose={() => setExportOpen(false)}>
-            <div className="space-y-0.5">
-              <div className="px-2 pb-0.5 pt-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{t('export.forDrivers')}</div>
-              <MenuItem icon={<FileText className="h-4 w-4" />} label={t('export.routesheet')} onClick={() => { setExportOpen(false); openRouteSheets(); }} />
-              <MenuItem icon={<FileSpreadsheet className="h-4 w-4" />} label={t('export.csv')} onClick={() => { setExportOpen(false); downloadUrl(api.exportCsvUrl(plan.id)); }} />
-              <div className="px-2 pb-0.5 pt-1.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{t('export.handoffGroup')}</div>
-              <MenuItem icon={<FileSpreadsheet className="h-4 w-4" />} label={t('export.routes')} onClick={() => { setExportOpen(false); downloadUrl(api.routesCsvUrl(plan.id)); }} />
-              <MenuItem icon={<FileJson className="h-4 w-4" />} label={t('export.handoff')} onClick={() => { setExportOpen(false); downloadUrl(api.handoffJsonUrl(plan.id)); }} />
-            </div>
-          </Popover>
         </div>
       </div>
     </header>
   );
 }
 
-/* Compact icon-only toolbar button. The label is the accessible name (aria-label
- * + tooltip) so the control stays discoverable and keeps its test/SR identity;
- * an optional count renders as a small corner badge (e.g. open issues). */
-function IconButton({ onClick, label, warn, count, disabled, children }: {
-  onClick: () => void; label: string; warn?: boolean; count?: number; disabled?: boolean; children: React.ReactNode;
-}) {
-  return (
-    <Button variant="graphite" size="icon" onClick={onClick} disabled={disabled} title={label} aria-label={label}
-      className={`relative h-8 w-8 border ${warn ? 'border-warning/60 text-warning' : 'border-white/15'}`}>
-      {children}
-      {count != null && count > 0 && (
-        <span className="absolute -right-1 -top-1 min-w-[15px] rounded-full bg-warning px-0.5 text-center text-[9px] font-semibold leading-[15px] text-graphite">
-          {count > 99 ? '99+' : count}
-        </span>
-      )}
-    </Button>
-  );
-}
-
 function MenuItem({ icon, label, onClick }: { icon: React.ReactNode; label: string; onClick: () => void }) {
-  return (
-    <button type="button" onClick={onClick} className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent">
-      <span className="text-muted-foreground">{icon}</span> {label}
-    </button>
-  );
+  return <WorkspaceMenuItem icon={icon} label={label} onSelect={onClick}/>;
 }

@@ -81,9 +81,9 @@ test('GET /api/scenarios requires a day and lists the base for a known day', asy
 });
 
 test('rename rejects an empty label and 404s an unknown scenario', async () => {
-  const empty = await inj({ method: 'POST', url: '/api/scenarios/day1-base/rename', payload: { label: '' } });
+  const empty = await inj({ method: 'POST', url: '/api/scenarios/day1-base/rename', headers: { 'if-match': '"0"' }, payload: { label: '' } });
   assert.equal(empty.statusCode, 400);
-  const nf = await inj({ method: 'POST', url: '/api/scenarios/scn_nope/rename', payload: { label: 'x' } });
+  const nf = await inj({ method: 'POST', url: '/api/scenarios/scn_nope/rename', headers: { 'if-match': '"0"' }, payload: { label: 'x' } });
   assert.equal(nf.statusCode, 404);
 });
 
@@ -95,7 +95,7 @@ test('scenario import rejects a bad bundle and an unknown day', async () => {
 });
 
 test('DELETE a base scenario is rejected (400)', async () => {
-  const r = await inj({ method: 'DELETE', url: '/api/scenarios/day1-base' });
+  const r = await inj({ method: 'DELETE', url: '/api/scenarios/day1-base', headers: { 'if-match': '"0"' } });
   assert.equal(r.statusCode, 400);
 });
 
@@ -112,6 +112,18 @@ test('handoff.json serves a structured dispatch plan', async () => {
   const h = r.json() as { otto_dispatch_plan: number; routes: unknown[] };
   assert.equal(h.otto_dispatch_plan, 1);
   assert.ok(Array.isArray(h.routes) && h.routes.length > 0);
+});
+
+test('legacy exports label their snapshot but cannot claim shared approval', async () => {
+  for (const suffix of ['export.csv', 'routes.csv', 'routesheet.html', 'handoff.json']) {
+    const r = await inj({ method: 'GET', url: `/api/plans/day1-baseline/${suffix}` });
+    assert.equal(r.statusCode, 200);
+    assert.ok(['Draft', 'Superseded'].includes(String(r.headers['x-cursus-export-status'])));
+    assert.match(String(r.headers['cache-control']), /no-store/);
+    assert.match(r.body, /planSha256/);
+    const strict = await inj({ method: 'GET', url: `/api/plans/day1-baseline/${suffix}?approval=required` });
+    assert.equal(strict.statusCode, 409);
+  }
 });
 
 test('evaluate recomputes a reordered trip without a re-solve', async () => {
@@ -144,17 +156,17 @@ test('bulk edits apply several pins in one forked copy', async () => {
   const baseR = await inj({ method: 'POST', url: '/api/scenarios', payload: { day: 'day1' } });
   const base = baseR.json() as { id: string };
   const edits = [{ op: 'pin', orderNo: 'BULK-1', vehicleId: 0 }, { op: 'pin', orderNo: 'BULK-2', vehicleId: 0 }];
-  const r = await inj({ method: 'POST', url: `/api/scenarios/${base.id}/edits`, payload: { edits } });
+  const r = await inj({ method: 'POST', url: `/api/scenarios/${base.id}/edits`, headers: { 'if-match': '"0"' }, payload: { edits } });
   assert.equal(r.statusCode, 201); // forked a copy from the base
   const sc = r.json() as { kind: string; pins: { orderNo: string; vehicleId: number }[] };
   assert.equal(sc.kind, 'copy');
   assert.ok(sc.pins.some((p) => p.orderNo === 'BULK-1') && sc.pins.some((p) => p.orderNo === 'BULK-2'));
 
-  const empty = await inj({ method: 'POST', url: `/api/scenarios/${base.id}/edits`, payload: { edits: [] } });
+  const empty = await inj({ method: 'POST', url: `/api/scenarios/${base.id}/edits`, headers: { 'if-match': '"0"' }, payload: { edits: [] } });
   assert.equal(empty.statusCode, 400);
-  const nf = await inj({ method: 'POST', url: '/api/scenarios/nope/edits', payload: { edits } });
+  const nf = await inj({ method: 'POST', url: '/api/scenarios/nope/edits', headers: { 'if-match': '"0"' }, payload: { edits } });
   assert.equal(nf.statusCode, 404);
-  const badEdit = await inj({ method: 'POST', url: `/api/scenarios/${base.id}/edits`, payload: { edits: [{ op: 'nonsense' }] } });
+  const badEdit = await inj({ method: 'POST', url: `/api/scenarios/${base.id}/edits`, headers: { 'if-match': '"0"' }, payload: { edits: [{ op: 'nonsense' }] } });
   assert.equal(badEdit.statusCode, 400);
 });
 

@@ -23,7 +23,7 @@ Surge and `matrix_build` are native executables inside the Cursus image and are
 spawned through the existing Cursus interfaces.
 
 The deployment pins OTTO commit
-`367061d015f6776f7ea27fb01726c1a14cb4614c`. `OTTO_ROOT` controls the checkout
+`25a518835e864c589c104012a8e32dd127a9a1d8`. `OTTO_ROOT` controls the checkout
 used to build OTTO service/preparation images and accepts Compose-supported
 relative or absolute paths. The Cursus application image deliberately builds
 its native CLI tools from the pinned `vendor/otto` submodule, keeping its Docker
@@ -55,8 +55,10 @@ sender with `CURSUS_AUTH_FROM` and the external HTTPS URL with
 
 Magic-link challenges are hashed, expire after ten minutes and are one-use.
 Sessions are revocable, expire after seven days, and use Secure, HttpOnly,
-SameSite cookies. The initial allowlisted users receive admin membership in the
-single configured tenant. SQLite runs in WAL mode; back up the database along
+SameSite cookies. Plain allowlists bootstrap Admin membership; explicit JSON
+allowlists also support read-only Reviewer membership. See [Access roles](../README.md#access-roles)
+for the role matrix, private configuration, migration and audited operator command.
+Existing roles are never elevated at login. SQLite runs in WAL mode; back up the database along
 with the rest of `CURSUS_DATA_PATH`.
 
 This release intentionally supports one configured tenant. Identity,
@@ -172,3 +174,24 @@ fixture is stored here.
 
 No speculative resource limits are imposed. Use `docker stats --no-stream` and
 job elapsed time in the API to establish workload-specific sizing.
+
+R2 connection limits, readiness behavior, safe diagnostic signals and recovery tests are documented in [R2 resilience](../docs/r2-resilience.md).
+
+### Isolated acceptance when Docker's disk is full
+
+The test-only S3 fixture can use a fresh host-backed scratch child instead of
+Docker's internal disk. Choose an existing parent directory for disposable tests:
+
+```bash
+mkdir -p /absolute/path/to/disposable-tests
+python3 deploy/acceptance.py --scratch-root /absolute/path/to/disposable-tests \
+  --report /absolute/path/to/test-evidence/report.json
+```
+
+The runner creates its own random child, mounts only that child into the test
+object store and deletes it only after the isolated Compose project stops.
+Existing parent contents are preserved. Failed teardown retains the child and
+records its location for recovery. This option does not reconfigure Docker,
+restart existing stacks or use customer data. CI retains its project-scoped
+named volume by default. The synthetic SeaweedFS fixture uses small disk-backed
+volume extents with preallocation disabled; production continues to use R2.

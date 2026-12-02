@@ -1,6 +1,14 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { config } from './config.js';
+import { createHash } from 'node:crypto';
+
+/** Stable across JSONB/object key reordering on independent replicas. */
+export function tariffIdentity(tariff:Tariff):string {
+  const canonical=(value:unknown):unknown=>value&&typeof value==='object'&&!Array.isArray(value)
+    ?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a<b?-1:a>b?1:0).map(([key,item])=>[key,canonical(item)])):value;
+  return createHash('sha256').update(JSON.stringify(canonical(tariff))).digest('hex');
+}
 
 /*
  * Plan cost estimation under a carrier tariff.
@@ -103,8 +111,30 @@ function rateForClass(table: Record<string, number>, vehicleClass: string | null
   return fallback;
 }
 
+/** Effective rates from the exact same class selection and multiplier rules as
+ * the existing calculator. Capture these before persistence reorders map keys. */
+export function effectiveCostRates(tariff:Tariff,vehicle:{vehicleClass:string|null;isSubcontractor:boolean}) {
+  const perTrip=tariff.model==='per_trip';
+  return {fixedBase:perTrip?tariff.perTripBase:rateForClass(tariff.fixedByClass,vehicle.vehicleClass,tariff.fixedPerVehicle),
+    perKm:perTrip?tariff.perKm:rateForClass(tariff.perKmByClass,vehicle.vehicleClass,tariff.perKmDefault),
+    perDrop:perTrip?tariff.perDrop:0,includedDrops:perTrip?tariff.includedDrops:0,
+    multiplier:vehicle.isSubcontractor?tariff.subcontractorMultiplier:perTrip?tariff.ownFleetMultiplier:1};
+}
+
 export interface VehicleCost { fixed: number; variable: number; total: number }
 export interface TripShape { distanceKm: number; drops: number } // drops = delivery stops on the trip
+
+/** Allocate the existing authoritative vehicle total; never change the tariff
+ * calculation. Rounded trip estimates must reconcile without negative residue. */
+export function reconcileTripCosts(total:number,estimates:number[]):number[] {
+  if(![total,...estimates].every(n=>typeof n==='number'&&Number.isFinite(n)&&n>=0)||!estimates.length&&total!==0)
+    throw new Error('Invalid trip cost allocation');
+  let allocated=0;
+  return estimates.map((estimate,index)=>{
+    const cost=index===estimates.length-1?total-allocated:Math.min(total-allocated,estimate);
+    allocated+=cost;return cost;
+  });
+}
 
 /** Cost of one used vehicle given its class, subcontractor flag, and route km
  * (per_vehicle model only). */

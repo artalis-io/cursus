@@ -226,6 +226,9 @@ services:
       carta: { condition: service_healthy }
     environment:
       CURSUS_RUNTIME_MODE: stateful
+      CURSUS_HARD_LOADING_ENABLED: ${CURSUS_HARD_LOADING_ENABLED:-0}
+      CURSUS_INPUT_UPDATES_ENABLED: ${CURSUS_INPUT_UPDATES_ENABLED:-0}
+      CURSUS_MANUAL_SETTINGS_FILE: ${CURSUS_MANUAL_SETTINGS_FILE:-}
       CURSUS_DATABASE_URL_FILE: /run/secrets/database_url
       CURSUS_R2_ENDPOINT: ${CURSUS_R2_ENDPOINT:?set CURSUS_R2_ENDPOINT}
       CURSUS_R2_BUCKET: ${CURSUS_R2_BUCKET:?set an isolated staging bucket}
@@ -248,6 +251,7 @@ services:
       DISPATCH_MAX_CONCURRENT_IMPORTS: ${DISPATCH_MAX_CONCURRENT_IMPORTS:-1}
       DISPATCH_MAX_SOLVE_QUEUE: ${DISPATCH_MAX_SOLVE_QUEUE:-8}
       DISPATCH_SOLVE_SECONDS: ${DISPATCH_SOLVE_SECONDS:-240}
+      DISPATCH_MAX_SOLVE_SECONDS: ${DISPATCH_MAX_SOLVE_SECONDS:-600}
       DISPATCH_SOLVE_THREADS: ${DISPATCH_SOLVE_THREADS:-4}
       DATASET_ROOT: /data/customer
       VELO_GRAPH: /data/osm/cursus/${OSM_ASSET_NAME:-default}/current/map.vlg
@@ -262,6 +266,11 @@ services:
       - type: bind
         source: ${CURSUS_STAGING_STATE_PATH:?set CURSUS_STAGING_STATE_PATH}
         target: /state
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${CURSUS_MANUAL_SETTINGS_PATH:-./deploy/manual-settings.disabled.json}
+        target: /run/config/manual-settings.json
+        read_only: true
         bind: { create_host_path: false }
       - type: bind
         source: ${OSM_DATA_PATH:?set OSM_DATA_PATH}

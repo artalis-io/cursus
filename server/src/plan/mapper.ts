@@ -1,3 +1,8 @@
+import {withPlanningEvidence} from '../planning-evidence.js';
+import {windowContains} from '../time-windows.js';
+import {captureFleet,type FleetSource} from './fleet-snapshot.js';
+import {captureCosting} from '../cost-review.js';
+import {loadingSnapshot} from '../loading.js';
 import { createHash } from 'node:crypto';
 import type {
   Plan, PlanStop, PlanTrip, PlanVehicle, PlanUnassigned, PlanCost, PlanVehicleCost,
@@ -7,8 +12,8 @@ import type { LoadedDay, OrderInfo, VehicleInfo } from '../data/dataset.js';
 import { vehicleInfoFor } from '../data/dataset.js';
 import { colorForIndex } from '../colors.js';
 import { metersToKm } from '../units.js';
-import { makeLeg, waitSec, lateSec, replayTrip } from './schedule.js';
-import { loadTariff, vehicleCostFor, tripCost, type Tariff } from '../cost.js';
+import { makeLeg, waitSec, replayTrip } from './schedule.js';
+import { loadTariff, vehicleCostFor, tripCost,reconcileTripCosts, type Tariff } from '../cost.js';
 import { grossTonnage, hasTailLift } from './access.js';
 
 export interface FleetLimits { maxKg: number; maxPallets: number; anyTailLift: boolean; minTonnage: number }
@@ -21,7 +26,7 @@ export interface FleetLimits { maxKg: number; maxPallets: number; anyTailLift: b
 export function classifyUnassigned(
   reqDef: Pick<SurgeRequestDef, 'allowed_vehicles'> | undefined,
   task: Pick<SurgeTask, 'demand'> | undefined,
-  info: { requiresTailLift?: boolean; maxTonnage?: number | null } | null,
+  info: { requiresTailLift?: boolean|null; maxTonnage?: number | null } | null,
   fleet: FleetLimits,
 ): UnassignedReason {
   if (reqDef?.allowed_vehicles && reqDef.allowed_vehicles.length > 0) return 'PINNED_INFEASIBLE';
@@ -37,6 +42,7 @@ export function classifyUnassigned(
 export const TIMING_TOL_SEC = 1e-3;
 
 export interface MapInputs {
+  fleet?:FleetSource;
   day: LoadedDay;
   request: SurgeRequest;     // the exact request solved (may be scope-filtered)
   solution: SurgeSolution;
@@ -104,16 +110,18 @@ export function mapSolutionToPlan(inp: MapInputs): Plan {
         const loc = task ? request.locations[task.location_id] : undefined;
         const lon = loc?.x ?? 0, lat = loc?.y ?? 0;
         const orderNo = task?.ref ?? String(s.task_id);
-        const info = inp.enrichment.get(orderNo) ?? null;
+        const info = inp.day.deliveryEnrichment?.get(s.request_id) ?? inp.enrichment.get(orderNo) ?? null;
         const weightKg = task?.demand[0] ?? 0;
         const pallets = task?.demand[1] ?? 0;
         loadKg += weightKg; loadPallets += pallets;
-        const twLate = r?.windowLate ?? task?.tw_late ?? 0;
-        const lateBySec = r ? lateSec(r.serviceStart, r.windowLate) : 0;
+        const twLate = task?.tw_late ?? 0;
+        const lateBySec = r?.lateBySec ?? 0;
         if (r) {
           const drift = Math.max(Math.abs(s.arrival - r.arrival), Math.abs(s.service_start - r.serviceStart), Math.abs(s.departure - r.departure));
           if (drift > TIMING_TOL_SEC) violations.push({ type: 'TIMING', vehicle_id: route.vehicle_id, request_id: s.request_id, orderNo, drift });
-          if (r.missedWindow || lateBySec > TIMING_TOL_SEC) violations.push({ type: 'HARD_TW', vehicle_id: route.vehicle_id, request_id: s.request_id, actual: r.serviceStart, limit: twLate });
+          // The replay starts unloading inside a window unless every window had closed.
+          if (!windowContains(r.serviceStart, r.windows) && lateBySec > TIMING_TOL_SEC)
+            violations.push({ type: 'HARD_TW', vehicle_id: route.vehicle_id, request_id: s.request_id, actual: r.serviceStart, limit: twLate });
         }
         if (info?.requiresTailLift && (!rv || !hasTailLift(rv, inp.vehicleInfo))) violations.push({ type: 'TAIL_LIFT', vehicle_id: route.vehicle_id, request_id: s.request_id, orderNo });
         if (info?.maxTonnage != null && (tonnage == null || tonnage > info.maxTonnage))
@@ -121,6 +129,7 @@ export function mapSolutionToPlan(inp: MapInputs): Plan {
         // Shown as Surge reported them; the replay above only verifies them.
         const arrivalSec = s.arrival, serviceStartSec = s.service_start, departureSec = s.departure;
         return {
+          requestId: s.request_id,
           orderId: info?.id ?? null,
           orderNo,
           customer: info?.customer ?? null,
@@ -130,7 +139,8 @@ export function mapSolutionToPlan(inp: MapInputs): Plan {
           arrivalSec,
           serviceStartSec,
           departureSec,
-          twStartSec: task?.tw_early ?? task?.time_windows?.[0]?.early ?? 0,
+          ...(task?.time_windows&&r?{timeWindows:r.windows}:{}),
+          twStartSec: task?.tw_early ?? 0,
           twEndSec: twLate,
           pallets, weightKg,
           // Time actually spent unloading here: 0 for a drop member that is not last.
@@ -138,7 +148,7 @@ export function mapSolutionToPlan(inp: MapInputs): Plan {
           waitSec: waitSec(arrivalSec, serviceStartSec),
           travelToSec: r?.travelToSec ?? 0,
           lateBySec,
-          requiresTailLift: Boolean(info?.requiresTailLift),
+          requiresTailLift: info?info.requiresTailLift:false,
           maxTonnage: info?.maxTonnage ?? null,
           ...(r?.sharedDrop ? { sharedDrop: true } : {}),
         };
@@ -216,8 +226,9 @@ export function mapSolutionToPlan(inp: MapInputs): Plan {
     const task = taskId != null ? taskById.get(taskId) : undefined;
     const loc = task ? request.locations[task.location_id] : undefined;
     const orderNo = task?.ref ?? String(rid);
-    const info = inp.enrichment.get(orderNo) ?? null;
+    const info = inp.day.deliveryEnrichment?.get(rid) ?? inp.enrichment.get(orderNo) ?? null;
     return {
+      requestId: rid,
       orderId: info?.id ?? null,
       orderNo,
       customer: info?.customer ?? null,
@@ -242,6 +253,8 @@ export function mapSolutionToPlan(inp: MapInputs): Plan {
       vehicleClass: v.vehicleClass, isSubcontractor: v.isSubcontractor, distanceKm: v.distanceKm,
       trips: v.trips.map((t) => ({ distanceKm: t.distanceKm, drops: t.stops.length })),
     });
+    const allocation=reconcileTripCosts(c.total,v.trips.map(trip=>trip.costFt!));
+    for(const [index,trip] of v.trips.entries())trip.costFt=allocation[index]!;
     return { vehicleId: v.id, ref: v.ref, vehicleClass: v.vehicleClass, distanceKm: v.distanceKm, fixedCost: c.fixed, variableCost: c.variable, totalCost: c.total };
   });
   const cost: PlanCost = {
@@ -253,8 +266,14 @@ export function mapSolutionToPlan(inp: MapInputs): Plan {
     perVehicle,
   };
   const objective: 'vehicles' | 'distance' = request.config.lexicographic_objective === false ? 'distance' : 'vehicles';
+  const document=inp.day.shipmentDocument,ids=new Set(request.requests.map(r=>r.id));
+  const deliveries=document?.deliveries.filter(d=>ids.has(d.requestId));
+  const shipmentIds=new Set(deliveries?.map(d=>d.shipmentId));
 
-  return {
+  const plan:Plan = {
+    ...(inp.day.physicalLoading&&inp.day.physicalLoadingSha256?{physicalLoading:loadingSnapshot(inp.day.physicalLoading,inp.day.physicalLoadingSha256,vehicles)}:{}),
+    ...(document&&inp.day.shipmentSha256?{shipmentMetadata:{datasetSha256:document.datasetSha256,sourceSha256:inp.day.shipmentSha256,
+      loadingFeasibility:'not_evaluated' as const,deliveries:structuredClone(deliveries!),shipments:structuredClone(document.shipments.filter(s=>shipmentIds.has(s.id)))}}:{}),
     id: inp.planId,
     scenarioId: inp.scenarioId,
     scenarioRevision: inp.scenarioRevision,
@@ -263,6 +282,9 @@ export function mapSolutionToPlan(inp: MapInputs): Plan {
     source: inp.source,
     objective,
     provenance: {
+      ...(inp.day.shipmentSha256?{shipmentSha256:inp.day.shipmentSha256}:{}),
+      ...(inp.day.planningProfiles?.length?{planningProfiles:structuredClone(inp.day.planningProfiles)}:{}),
+      ...(inp.day.datasetRequestSha256 ? { datasetSha256: inp.day.datasetRequestSha256 } : {}),
       ...(inp.day.planningPolicy ? { planningPolicy: structuredClone(inp.day.planningPolicy) } : {}),
       inputSha256: sha256(JSON.stringify(request)),
       solverConfig: request.config,
@@ -286,4 +308,7 @@ export function mapSolutionToPlan(inp: MapInputs): Plan {
     vehicles,
     unassigned,
   };
+  plan.provenance.costing=captureCosting(plan,tariff);
+  plan.provenance.fleet=captureFleet(plan,inp.fleet??{vehicles:request.vehicles,complete:false});
+  return withPlanningEvidence(plan,inp.day);
 }

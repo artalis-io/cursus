@@ -1,3 +1,6 @@
+import {loadingFixture} from './loading-fixture.js';
+import {loadConvertedDay} from './conversion.js';
+import {manualFixture} from './manual-fixture.js';
 import assert from 'node:assert/strict';
 import { test, before, after } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -173,6 +176,115 @@ integration('PostgreSQL magic links persist sessions and queue email atomically'
   await a.pool.query("UPDATE email_outbox SET state='sent',sent_at=now() WHERE tenant_id=$1 AND payload->'to'->>0='admin@example.test'", [tenant]);
 });
 
+integration('schema-2 upgrade preserves memberships and sessions under concurrent migration', async () => {
+  const members = (await a.pool.query('SELECT * FROM memberships ORDER BY tenant_id,user_id')).rows;
+  const sessions = (await a.pool.query('SELECT * FROM sessions ORDER BY token_hash')).rows;
+  // This is the disposable integration database, never a production endpoint.
+  await a.tx(async client => {
+    await client.query('ALTER TABLE memberships DROP CONSTRAINT memberships_role_check');
+    await client.query("ALTER TABLE memberships ADD CONSTRAINT memberships_role_check CHECK(role IN ('admin','reviewer'))");
+    await client.query('DELETE FROM schema_migrations WHERE version=3');
+  });
+  await Promise.all([a.migrate(), b.migrate()]);
+  assert.deepEqual((await a.pool.query('SELECT * FROM memberships ORDER BY tenant_id,user_id')).rows, members);
+  assert.deepEqual((await b.pool.query('SELECT * FROM sessions ORDER BY token_hash')).rows, sessions);
+  assert.deepEqual((await a.pool.query('SELECT version FROM schema_migrations ORDER BY version')).rows.map(r => r.version), [1, 2, 3, 4, 5]);
+});
+
+integration('Admin, Planner and Reviewer sessions enforce tenant-scoped permissions on both replicas', async () => {
+  const id = `roles-${randomUUID()}`, dir = await mkdtemp(join(tmpdir(), 'cursus-roles-'));
+  const allow = join(dir, 'allowed');
+  await writeFile(allow, JSON.stringify({ admins: ['one@example.test', 'two@example.test'], planners: ['planner@example.test'], reviewers: ['reader@example.test'] }), { mode: 0o600 });
+  const cfg = { allowedEmailsFile: allow, publicOrigin: 'https://cursus.example.test', from: 'login@example.test',
+    tenantId: id, tenantName: 'Role integration', secureCookies: true };
+  const authA = new StatefulAuthService(a, cfg), authB = new StatefulAuthService(b, cfg);
+  await authA.initialize();
+  const apps = await Promise.all([a, b].map((store, i) => createStatefulApi({ store, auth: i ? authB : authA,
+    tenantId: id, tenantName: cfg.tenantName, publicOrigin: cfg.publicOrigin })));
+  const login = async (email: string) => {
+    await authA.requestMagicLink(email);
+    const { rows } = await a.pool.query<{ payload: { html: string } }>(`SELECT payload FROM email_outbox
+      WHERE tenant_id=$1 AND payload->'to'->>0=$2 ORDER BY created_at DESC LIMIT 1`, [id, email]);
+    const token = decodeURIComponent(rows[0]!.payload.html.match(/token=([^"<]+)/)![1]!);
+    const session = await authB.consumeMagicLink(token); assert.ok(session); return session;
+  };
+  try {
+    const scenario = await new ScenarioRepository(a, id).ensureBase('roles-day', 'Role test');
+    const admin = await login('one@example.test'); await login('two@example.test');
+    const reader = await login('reader@example.test');
+    const readHeaders = { cookie: `cursus_session=${reader}`, origin: cfg.publicOrigin };
+    for (const app of apps) {
+      assert.equal((await app.inject({ url: '/api/auth/me', headers: readHeaders })).json().role, 'reviewer');
+      assert.equal((await app.inject({ url: `/api/scenarios/${scenario.id}`, headers: readHeaders })).statusCode, 200);
+      assert.equal((await app.inject({ url: `/api/scenarios/${scenario.id}/export`, headers: readHeaders })).statusCode, 200);
+      for (const url of [`/api/scenarios/${scenario.id}/edit`, `/api/scenarios/${scenario.id}/solve`, '/api/import/upload'])
+        assert.equal((await app.inject({ method: 'POST', url, headers: readHeaders, payload: { edit: { op: 'removeVehicle', vehicleId: 1 }, role: 'admin' } })).statusCode, 403);
+      assert.equal((await app.inject({ method: 'DELETE', url: `/api/scenarios/${scenario.id}`, headers: readHeaders })).statusCode, 403);
+      assert.equal((await app.inject({method:'DELETE',url:`/api/jobs/${randomUUID()}`,headers:readHeaders})).statusCode,403);
+    }
+    assert.equal((await a.listScenarios(id)).length, 1);
+    assert.equal((await a.pool.query('SELECT count(*)::int n FROM jobs WHERE tenant_id=$1', [id])).rows[0].n, 0);
+    await authB.setRole('one@example.test', 'reviewer');
+    for (const app of apps) {
+      const headers = { cookie: `cursus_session=${admin}`, origin: cfg.publicOrigin };
+      assert.equal((await app.inject({ url: '/api/auth/me', headers })).json().role, 'reviewer');
+      assert.equal((await app.inject({ method: 'POST', url: '/api/scenarios', headers, payload: { from: scenario.id } })).statusCode, 403);
+    }
+    await login('one@example.test');
+    assert.equal((await authA.authenticate(admin))?.role, 'reviewer', 'new login must not undo a demotion');
+    await assert.rejects(authA.setRole('two@example.test', 'reviewer'), /last tenant administrator/);
+    await assert.rejects(authA.setRole('two@example.test', 'planner'), /last tenant administrator/);
+    const planner = await login('planner@example.test');
+    const plannerHeaders = { cookie: `cursus_session=${planner}`, origin: cfg.publicOrigin };
+    const objectCount = (await a.pool.query('SELECT count(*)::int n FROM objects WHERE tenant_id=$1', [id])).rows[0].n;
+    const jobCount = (await a.pool.query('SELECT count(*)::int n FROM jobs WHERE tenant_id=$1', [id])).rows[0].n;
+    for (const app of apps) {
+      const me = (await app.inject({ url: '/api/auth/me', headers: plannerHeaders })).json();
+      assert.equal(me.role, 'planner'); assert.ok(me.permissions.includes('scenario.edit'));
+      assert.ok(!me.permissions.includes('dataset.upload')); assert.ok(me.permissions.includes('optimization.cancel'));
+      const created = await app.inject({ method: 'POST', url: '/api/scenarios', headers: plannerHeaders, payload: { from: scenario.id } });
+      assert.equal(created.statusCode, 201);
+      const copy = created.json();
+      const beforeBatch = await a.getScenario(id, copy.id);
+      assert.equal((await app.inject({ method: 'POST', url: `/api/scenarios/${copy.id}/edits`, headers: { ...plannerHeaders, 'if-match': `"${copy.revision}"` },
+        payload: { edits: [{ op: 'removeVehicle', vehicleId: 99 }, { op: 'admitDataset', datasetId: 'no' }] } })).statusCode, 400);
+      assert.deepEqual(await a.getScenario(id, copy.id), beforeBatch, 'an invalid batch must not partially edit authoritative state');
+      assert.equal((await app.inject({ method: 'POST', url: `/api/scenarios/${copy.id}/edits`, headers: { ...plannerHeaders, 'if-match': `"${copy.revision}"` },
+        payload: { edits: [{ op: 'removeVehicle', vehicleId: 2 }, { op: 'restoreVehicle', vehicleId: 2 }] } })).statusCode, 200);
+      assert.equal((await app.inject({ method: 'POST', url: `/api/scenarios/${copy.id}/rename`, headers: { ...plannerHeaders, 'if-match': `"${copy.revision + 1}"` }, payload: { label: 'Planner revised' } })).statusCode, 200);
+      assert.equal((await app.inject({ method: 'POST', url: `/api/scenarios/${copy.id}/edit`, headers: { ...plannerHeaders, 'if-match': `"${copy.revision + 2}"` }, payload: { edit: { op: 'removeVehicle', vehicleId: 1 } } })).statusCode, 200);
+      assert.equal((await app.inject({ method: 'DELETE', url: `/api/scenarios/${copy.id}`, headers: plannerHeaders })).statusCode, 403);
+      for (const path of ['/api/import/upload', '/api/import/preview', '/api/import/geocode', '/api/import/admit',
+        '/api/import/datasets/anything/validate', '/api/import/datasets/anything/admit', '/api/import/datasets/anything/convert', '/api/auth/view-as'])
+        assert.equal((await app.inject({ method: 'POST', url: path, headers: plannerHeaders, payload: { role: 'admin' } })).statusCode, 403, path);
+      assert.equal((await app.inject({ method: 'DELETE', url: '/api/import/datasets/anything', headers: plannerHeaders })).statusCode, 403);
+      assert.equal((await app.inject({ url: `/api/scenarios/${copy.id}/export`, headers: plannerHeaders })).statusCode, 200);
+    }
+    assert.equal((await a.pool.query('SELECT count(*)::int n FROM objects WHERE tenant_id=$1', [id])).rows[0].n, objectCount);
+    assert.equal((await a.pool.query('SELECT count(*)::int n FROM jobs WHERE tenant_id=$1', [id])).rows[0].n, jobCount);
+    const audit = await a.pool.query("SELECT detail FROM audit_events WHERE tenant_id=$1 AND action='access.authorized'", [id]);
+    assert.ok(audit.rows.some(r => r.detail.role === 'planner' && r.detail.permission === 'scenario.edit'));
+    await authA.setRole('planner@example.test', 'reviewer');
+    for (const app of apps) assert.equal((await app.inject({ method: 'POST', url: '/api/scenarios', headers: plannerHeaders, payload: { from: scenario.id } })).statusCode, 403);
+    await login('planner@example.test');
+    assert.equal((await authB.authenticate(planner))?.role, 'reviewer');
+    await authA.setRole('reader@example.test', 'admin');
+    assert.equal((await authB.authenticate(reader))?.role, 'admin');
+    const headers = { cookie: `cursus_session=${reader}`, origin: cfg.publicOrigin };
+    assert.equal((await apps[1]!.inject({ method: 'POST', url: '/api/scenarios', headers, payload: { from: scenario.id } })).statusCode, 201);
+    const foreign = await createStatefulApi({ store: a, auth: authA, tenantId: tenant, tenantName: 'Other tenant' });
+    try { assert.equal((await foreign.inject({ url: '/api/scenarios', headers })).statusCode, 401); }
+    finally { await foreign.close(); }
+    assert.equal((await apps[0]!.inject({ method: 'POST', url: '/api/auth/logout', headers: readHeaders })).statusCode, 200);
+    assert.equal(await authB.authenticate(reader), null);
+  } finally {
+    await Promise.all(apps.map(app => app.close()));
+    // These test messages were never delivered. Retire only this fixture's
+    // intents so later global outbox-claim tests cannot consume them.
+    await a.pool.query("UPDATE email_outbox SET state='sent',sent_at=now() WHERE tenant_id=$1", [id]);
+  }
+});
+
 integration('provider acceptance followed by crash retries with one stable idempotency key', async () => {
   const mailTenant = `mail-${randomUUID()}`; await a.ensureTenant(mailTenant, 'Mail');
   const key = `ambiguous/${randomUUID()}`;
@@ -238,12 +350,12 @@ integration('two real HTTP server instances share scenarios, jobs, and fenced pl
     const created = await apiA.inject({ method: 'POST', url: '/api/scenarios', payload: { day: 'http-day', label: 'HTTP day' } });
     assert.equal(created.statusCode, 200);
     const base = created.json();
-    const edited = await apiB.inject({ method: 'POST', url: `/api/scenarios/${base.id}/edit`, payload: { edit: { op: 'removeVehicle', vehicleId: 7 } } });
+    const edited = await apiB.inject({ method: 'POST', url: `/api/scenarios/${base.id}/edit`, headers: { 'if-match': `"${base.revision}"` }, payload: { edit: { op: 'removeVehicle', vehicleId: 7 } } });
     assert.equal(edited.statusCode, 200);
     const scenario = edited.json();
     const visible = await apiA.inject({ method: 'GET', url: `/api/scenarios/${scenario.id}` });
     assert.deepEqual(visible.json().removedVehicleIds, [7]);
-    const queued = await apiA.inject({ method: 'POST', url: `/api/scenarios/${scenario.id}/solve`, payload: { budgetSec: 1 } });
+    const queued = await apiA.inject({ method: 'POST', url: `/api/scenarios/${scenario.id}/solve`, headers: { 'if-match': `"${scenario.revision}"` }, payload: { budgetSec: 1 } });
     assert.equal(queued.statusCode, 202);
     const jobId = queued.json().jobId;
     assert.equal(typeof jobId, 'string');
@@ -301,6 +413,7 @@ integration('two real HTTP server instances share scenarios, jobs, and fenced pl
     const evalLease = await a.claimJob('solve', 'evaluate-solver', 30); assert.ok(evalLease);
     await a.completeSolve(evalLease!, evalPlan, evalScenario, 1, {
       id: evalPlan, scenarioId: evalScenario, scenarioRevision: 1, day: '2026-05-06', createdAt: new Date().toISOString(),
+      provenance: { datasetSha256: requestObject.sha256 },
       objective: 'vehicles', source: 'live', stats: { vehiclesUsed: 1, servedOrders: 2, totalOrders: 2, totalDistanceKm: 3 },
       vehicles: [{ id: 7, ref: 'TEST-7', trips: [{ index: 0, startSec: 0, reloadSecAfter: 0,
         stops: [{ orderNo: 'ORDER-A' }, { orderNo: 'ORDER-B' }] }] }], unassigned: [],
@@ -366,4 +479,88 @@ nativeIntegration('real native Surge result from a killed lease is fenced at pub
   await b.completeSolve(takeover!, output.planId, output.scenarioId, output.scenarioRevision, output.plan);
   const job = await a.getJob(tenant, id); assert.equal(job?.state, 'succeeded');
   assert.ok((job?.result as { planId?: string })?.planId);
+});
+
+integration('budget admission and cross-replica cancellation preserve tenant and fence boundaries',async()=>{
+ const own=`budget-${randomUUID()}`,other=`foreign-${randomUUID()}`;
+ await a.ensureTenant(own,'Budget integration');await a.ensureTenant(other,'Other');
+ const scenario={id:'budget-scenario',day:'test',kind:'copy',parentId:null,revision:0,label:'Budget',createdAt:new Date().toISOString(),removedVehicleIds:[],pins:[],forbids:[],sequences:[],vehicleOverrides:[]};
+ await a.createScenario(own,scenario.id,scenario);
+ const app=await createStatefulApi({store:a,tenantId:own,tenantName:'Budget integration'});
+ const peer=await createStatefulApi({store:b,tenantId:own,tenantName:'Budget integration'});
+ try{
+  const limit=(await app.inject({url:'/api/auth/me'})).json().solveLimits.maxSeconds;
+  const post=(value:unknown)=>app.inject({method:'POST',url:`/api/scenarios/${scenario.id}/solve`,headers:{'if-match':'"0"'},payload:{budgetSec:value,fullBudget:true}});
+  const count=async()=>Number((await a.pool.query('SELECT count(*) FROM jobs WHERE tenant_id=$1',[own])).rows[0].count);
+  for(const value of [null,'600',0,-1,1.5,limit+1])assert.equal((await post(value)).statusCode,400);
+  assert.equal(await count(),0);
+  const queued=await post(Math.min(600,limit));assert.equal(queued.statusCode,202);
+  const id=queued.json().jobId;
+  assert.equal((await a.getJob(own,id))!.payload && ((await a.getJob(own,id))!.payload as {fullBudget:boolean}).fullBudget,true);
+  assert.equal(await b.cancelSolve(other,id),false);
+  const cancel=await Promise.all([app,peer].map(api=>api.inject({method:'DELETE',url:`/api/jobs/${id}`})));
+  assert.equal(cancel.filter(r=>r.json().cancelled).length,1);assert.ok(cancel.every(r=>r.json().status==='cancelled'));
+  assert.deepEqual((await peer.inject({method:'DELETE',url:`/api/jobs/${id}`})).json(),{cancelled:false,status:'cancelled'});
+  assert.equal(await a.claimJob('solve','no-cancelled-work',30,own),null);
+  const next=await post(1),running=next.json().jobId;
+  const lease=await a.claimJob('solve','cancel-owner',30,own);assert.equal(lease!.id,running);
+  assert.equal((await peer.inject({method:'DELETE',url:`/api/jobs/${running}`})).json().cancelled,true);
+  await assert.rejects(()=>a.heartbeatJob(lease!),StaleFenceError);
+  await assert.rejects(()=>a.completeSolve(lease!,'cancelled-result',scenario.id,0,{}),StaleFenceError);
+  assert.equal(await a.getPlan(own,'cancelled-result'),null);
+  const completed=await post(1),doneId=completed.json().jobId;
+  const winner=await a.claimJob('solve','completed-owner',30,own);assert.equal(winner!.id,doneId);
+  await a.completeSolve(winner!,'completed-result',scenario.id,0,{...manualFixture().parent,id:'completed-result',scenarioId:scenario.id,scenarioRevision:0});
+  assert.deepEqual((await peer.inject({method:'DELETE',url:`/api/jobs/${doneId}`})).json(),{cancelled:false,status:'completed'});
+  assert.ok(await a.getPlan(own,'completed-result'));
+ }finally{await app.close();await peer.close();}
+});
+
+integration('active solve discovery is tenant/actor scoped, includes legacy shared work and exposes no payload',async()=>{
+  const owner=`discovery-${randomUUID()}`,foreign=`discovery-other-${randomUUID()}`;
+  await a.ensureTenant(owner,'Discovery');await a.ensureTenant(foreign,'Other');
+  const mine=await a.enqueueJob(owner,'solve','mine',{submittedBy:'actor-a',scenarioId:'public-scenario',scenario:{day:'public-day'},referencePlanId:'public-plan'});
+  const other=await a.enqueueJob(owner,'solve','other',{submittedBy:'actor-b',scenarioId:'other-scenario'});
+  const legacy=await a.enqueueJob(owner,'solve','legacy',{scenarioId:'legacy-scenario'});
+  const hidden=await a.enqueueJob(foreign,'solve','foreign',{submittedBy:'actor-a'});
+  try{
+    assert.deepEqual(new Set((await a.activeSolveJobs(owner,'actor-a')).map(j=>j.id)),new Set([mine,legacy]));
+    assert(!(await a.activeSolveJobs(owner,'actor-a')).some(j=>j.id===other||j.id===hidden));
+    await a.cancelSolve(owner,mine);assert(!(await b.activeSolveJobs(owner,'actor-a')).some(j=>j.id===mine));
+    const app=await createStatefulApi({store:a,tenantId:owner,tenantName:'Discovery'});
+    try{
+      const response=await app.inject('/api/jobs/active');assert.equal(response.statusCode,200);
+      assert.equal(response.headers['cache-control'],'private, no-store');
+      const jobs=response.json();assert.equal(jobs.length,2);assert(jobs.every((j:Record<string,unknown>)=>!('payload' in j)&&!('submittedBy' in j)&&!('tenantId' in j)));
+    }finally{await app.close();}
+  }finally{
+    await a.pool.query('DELETE FROM jobs WHERE tenant_id=ANY($1::text[])',[[owner,foreign]]);
+  }
+});
+
+integration('physical loading admission crosses two real APIs without enabling hard loading or crossing tenants',async()=>{
+ const scope=`loading-${randomUUID()}`;await a.ensureTenant(scope,'Loading test');
+ const objects=new ObjectStore(bucket,{endpoint:s3Endpoint,accessKeyId:'integration',secretAccessKey:'integration'});
+ const one=await createStatefulApi({store:a,objects,tenantId:scope,tenantName:'Loading test'}),two=await createStatefulApi({store:b,objects,tenantId:scope,tenantName:'Loading test'});
+ const f=loadingFixture(),repository=new DatasetRepository(a,objects,scope);
+ try{
+  const address=await one.listen({host:'127.0.0.1',port:0});
+  const form=new FormData();form.set('file',new Blob([JSON.stringify(f.bundle)],{type:'application/json'}),'physical-loading.json');
+  const response=await fetch(`${address}/api/import/upload`,{method:'POST',body:form});assert.equal(response.status,201);
+  const upload=await response.json() as {datasetId:string};
+  const path=`/api/import/datasets/${upload.datasetId}`;
+  assert.equal((await one.inject({method:'POST',url:path+'/admit',payload:{}})).statusCode,409);
+  assert.equal((await one.inject({method:'POST',url:path+'/validate',payload:{}})).statusCode,200);
+  assert.equal((await two.inject({method:'POST',url:path+'/admit',payload:{}})).statusCode,200);
+  const admitted=await new DatasetRepository(b,objects,scope).get(upload.datasetId);assert.equal(admitted?.status,'admitted');
+  const manifest=admitted!.manifest as import('./conversion.js').ConvertedManifest;
+  const day=await loadConvertedDay(objects,scope,manifest,f.scenario);
+  assert.deepEqual(day.physicalLoading,f.document);assert.ok(!('loading' in day.request));
+  assert.equal(await new DatasetRepository(b,objects,tenant).get(upload.datasetId),null);
+  await assert.rejects(()=>loadConvertedDay(objects,tenant,manifest,f.scenario),/tenant/);
+  const bad=structuredClone(f.bundle);bad.physicalLoading.mode='hard' as 'disabled';
+  const rejected=await repository.upload(Buffer.from(JSON.stringify(bad)),'application/json');
+  assert.equal((await two.inject({method:'POST',url:`/api/import/datasets/${rejected.datasetId}/validate`,payload:{}})).statusCode,400);
+  assert.equal((await repository.get(rejected.datasetId))?.status,'uploaded');
+ }finally{await one.close();await two.close();objects.close();}
 });

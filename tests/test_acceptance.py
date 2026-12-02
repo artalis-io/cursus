@@ -41,3 +41,47 @@ class AcceptanceRunnerTests(unittest.TestCase):
         self.assertIn('read_only: true', compose)
         self.assertNotIn('/var/run/docker.sock', compose)
         self.assertNotIn('network_mode: host', compose)
+
+    def test_s3_fixture_does_not_preallocate_customer_scale_disk_or_ram(self):
+        compose = (ROOT / 'compose.integration.yaml').read_text()
+        self.assertIn('-master.volumePreallocate=false', compose)
+        self.assertIn('${CURSUS_TEST_S3_STORAGE:-s3-test-data}:/data', compose)
+        self.assertIn('-master.volumeSizeLimitMB=128', compose)
+        self.assertIn('-volume.max=0', compose)
+        self.assertNotIn('tmpfs: ["/data', compose)
+
+    def test_external_scratch_owns_only_a_fresh_child_and_waits_for_teardown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            keep = root / 'keep.txt'
+            keep.write_text('unrelated data')
+            child = acceptance.create_s3_scratch(root, 'cursus-test-owned')
+            (child / 'fixture.txt').write_text('public fixture')
+            self.assertFalse(acceptance.cleanup_s3_scratch(child, False))
+            self.assertTrue(child.exists())
+            self.assertTrue(acceptance.cleanup_s3_scratch(child, True))
+            self.assertFalse(child.exists())
+            self.assertEqual(keep.read_text(), 'unrelated data')
+            with self.assertRaisesRegex(ValueError, 'existing test scratch'):
+                acceptance.create_s3_scratch(root / 'missing', 'cursus-test-owned')
+            self.assertFalse((root / 'missing').exists())
+
+    def test_loading_contract_and_oracle_are_bound_to_the_harness(self):
+        original = Path.read_bytes
+        for relative in ['tests/acceptance/native-loading.py',
+                         'vendor/otto/surge/tests/test_loading_cli.py',
+                         'vendor/otto/surge/benchmarks/loading_reference.py']:
+            target = ROOT / relative
+            before = acceptance.harness_digest()
+            def changed(path):
+                data = original(path)
+                return data + b'\n# changed public test\n' if path == target else data
+            with patch.object(Path, 'read_bytes', changed):
+                self.assertNotEqual(acceptance.harness_digest(), before, relative)
+
+    def test_loading_fixtures_are_read_only_and_native_identity_is_checked(self):
+        compose = (ROOT / 'compose.acceptance.yaml').read_text()
+        self.assertIn('/acceptance-otto/test_loading_cli.py:ro', compose)
+        self.assertIn('/acceptance-otto/loading_reference.py:ro', compose)
+        source = (ROOT / 'deploy/acceptance.py').read_text()
+        self.assertIn("report['native_loading']['surge_sha256'] != report['runtime']['native']['surge']", source)

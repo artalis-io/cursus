@@ -5,6 +5,25 @@ WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
+COPY server/src/cost-review-contract.ts /src/server/src/cost-review-contract.ts
+COPY server/src/fleet-contract.ts /src/server/src/fleet-contract.ts
+COPY server/src/operating-limits.ts /src/server/src/operating-limits.ts
+COPY server/src/fleet-utilization.ts /src/server/src/fleet-utilization.ts
+COPY server/src/time-windows.ts /src/server/src/time-windows.ts
+COPY server/src/planning-evidence-contract.ts /src/server/src/planning-evidence-contract.ts
+COPY server/src/schedule-review.ts /src/server/src/schedule-review.ts
+COPY server/src/plan/timing.ts /src/server/src/plan/timing.ts
+COPY server/src/change-review-contract.ts /src/server/src/change-review-contract.ts
+COPY server/src/roles.ts /src/server/src/roles.ts
+COPY server/src/workflow-contract.ts /src/server/src/workflow-contract.ts
+COPY server/src/library-contract.ts /src/server/src/library-contract.ts
+COPY server/src/plan/identity.ts /src/server/src/plan/identity.ts
+COPY server/src/planning-profile-contract.ts /src/server/src/planning-profile-contract.ts
+COPY server/src/profile-change-contract.ts /src/server/src/profile-change-contract.ts
+COPY server/src/shipment-contract.ts /src/server/src/shipment-contract.ts
+COPY server/src/loading-contract.ts /src/server/src/loading-contract.ts
+COPY server/src/integration-contract.ts /src/server/src/integration-contract.ts
+COPY server/src/input-update-contract.ts /src/server/src/input-update-contract.ts
 RUN npm run build
 
 FROM node:20.19.5-bookworm-slim@sha256:9e70124bd00f47dd023e349cd587132ae61892acc0e47ed641416c3e18f401c3 AS server-build
@@ -32,8 +51,9 @@ FROM node:20.19.5-bookworm-slim@sha256:9e70124bd00f47dd023e349cd587132ae61892acc
 ARG OTTO_REVISION=unknown
 ARG CURSUS_REVISION=unknown
 ARG CURSUS_SCHEMA_MIN=1
-ARG CURSUS_SCHEMA_MAX=1
-LABEL org.opencontainers.image.title="Cursus" \
+ARG CURSUS_SCHEMA_MAX=5
+LABEL io.artalis.cursus.capabilities="prepared-planning-v2" \
+      org.opencontainers.image.title="Cursus" \
       org.opencontainers.image.source="https://github.com/artalis-io/cursus" \
       org.opencontainers.image.revision="$CURSUS_REVISION" \
       io.artalis.otto.revision="$OTTO_REVISION" \

@@ -40,7 +40,7 @@ export interface OrderInfo {
   twStart: string | null;    // HH:MM
   twEnd: string | null;
   serviceMin: number | null;
-  requiresTailLift: boolean;
+  requiresTailLift: boolean | null;
   maxTonnage: number | null; // max vehicle GVW (t) that can access the address
 }
 
@@ -129,8 +129,8 @@ export function enrichmentFromRecords(recs: Record<string, unknown>[]): Map<stri
       twStart: asStr(r.tw_start),
       twEnd: asStr(r.tw_end),
       serviceMin: typeof r.service_min === 'number' ? r.service_min : null,
-      requiresTailLift: Boolean(r.requires_tail_lift) || hasTailLiftReq(asStr(r.special_req)),
-      maxTonnage: parseTonnage(asStr(r.special_req)),
+      requiresTailLift: r.requires_tail_lift===null?null:Boolean(r.requires_tail_lift) || hasTailLiftReq(asStr(r.special_req)),
+      maxTonnage: typeof r.modelled_max_gross_weight_kg==='number'&&r.modelled_max_gross_weight_kg>0?Math.min(typeof r.max_gross_weight_kg==='number'?r.max_gross_weight_kg:Infinity,r.modelled_max_gross_weight_kg)/1000:r.max_gross_weight_kg===null?null:typeof r.max_gross_weight_kg==='number'&&Number.isFinite(r.max_gross_weight_kg)&&r.max_gross_weight_kg>0?r.max_gross_weight_kg/1000:parseTonnage(asStr(r.special_req)),
     });
   }
   return m;
@@ -168,6 +168,15 @@ export function vehicleInfoFor(ref: string, table: Map<string, VehicleInfo>): Ve
 }
 
 export interface LoadedDay {
+  planningSettings?:unknown;
+  planningEvidence?:import('../planning-evidence-contract.js').PlanningEvidence;
+  physicalLoading?: import('../loading-contract.js').LoadingDocument;
+  physicalLoadingSha256?: string;
+  shipmentDocument?: import('../shipment-contract.js').ShipmentDocument;
+  shipmentSha256?:string;
+  deliveryEnrichment?: Map<number,OrderInfo>;
+  planningProfiles?: import('../planning-profiles.js').ProfileRef[];
+  verifiedSharedAccessRefs?:Set<string>; // duplicate labels whose source safety facts agree
   datasetRequestSha256?: string; // immutable admitted input identity for server-owned approvals
   planningPolicy?: import('../plan/policy.js').PlanningPolicy;
   def: DayDef;
@@ -177,6 +186,20 @@ export interface LoadedDay {
   scopeTaskIds: Set<number>;   // tasks whose order falls on this day
   depot: { name: string; lon: number; lat: number };
   enrichment: Map<string, OrderInfo>;   // order_no -> OrderInfo for display
+}
+
+/** Duplicate display references may share safety facts only when every source
+ * record independently declares the same GVW/lift requirements. Identity still
+ * comes from stable request IDs, never from the duplicated reference. */
+export function verifiedSharedAccessReferences(records:Record<string,unknown>[]):Set<string> {
+  const facts=new Map<string,{signature:string;count:number;consistent:boolean}>();
+  for(const record of records){
+    const info=[...enrichmentFromRecords([record]).values()][0]!;
+    const signature=JSON.stringify([info.maxTonnage,info.requiresTailLift]),previous=facts.get(info.orderNo);
+    if(previous){previous.count++;previous.consistent&&=previous.signature===signature;}
+    else facts.set(info.orderNo,{signature,count:1,consistent:true});
+  }
+  return new Set([...facts].filter(([,v])=>v.count>1&&v.consistent).map(([ref])=>ref));
 }
 
 let _enrichment: Map<string, OrderInfo> | null = null;

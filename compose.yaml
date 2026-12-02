@@ -73,7 +73,7 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        OTTO_REVISION: ${OTTO_REVISION:-b650a2534d0c36dc45723c991aad1985fb9328ec}
+        OTTO_REVISION: ${OTTO_REVISION:-25a518835e864c589c104012a8e32dd127a9a1d8}
     user: ${CURSUS_UID:-10001}:${CURSUS_GID:-10001}
     depends_on:
       velo: { condition: service_healthy }
@@ -92,6 +92,7 @@ services:
       DISPATCH_CORS_ORIGINS: ${DISPATCH_CORS_ORIGINS:-}
       DISPATCH_STRICT_CONFIG: "1"
       DISPATCH_SOLVE_SECONDS: ${DISPATCH_SOLVE_SECONDS:-240}
+      DISPATCH_MAX_SOLVE_SECONDS: ${DISPATCH_MAX_SOLVE_SECONDS:-600}
       DISPATCH_SOLVE_THREADS: ${DISPATCH_SOLVE_THREADS:-4}
       DISPATCH_DATA_DIR: /state/application
       DISPATCH_UPLOADS_DIR: /state/uploads
@@ -143,7 +144,7 @@ services:
       OSM_PBF_FILE: ${OSM_PBF_FILE:-hungary-latest.osm.pbf}
       OSM_PBF_URL: ${OSM_PBF_URL:-https://download.geofabrik.de/europe/hungary-latest.osm.pbf}
       OSM_ASSET_NAME: ${OSM_ASSET_NAME:-default}
-      OTTO_REVISION: ${OTTO_REVISION:-b650a2534d0c36dc45723c991aad1985fb9328ec}
+      OTTO_REVISION: ${OTTO_REVISION:-25a518835e864c589c104012a8e32dd127a9a1d8}
     volumes:
       - type: bind
         source: ${OSM_DATA_PATH:?set OSM_DATA_PATH}

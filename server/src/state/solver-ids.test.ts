@@ -46,6 +46,21 @@ test('edited stop sequences seed native construction using compact IDs', () => {
   assert.equal(native.request.requests[1]!.delivery_task_id, 1);
 });
 
+test('forbidden sequence seeds are removed entirely, never serialized as empty native routes', () => {
+  const request = { vehicles: [{ id: 7 }], tasks: [{ id: 4, ref: 'A' }],
+    requests: [{ id: 12, delivery_task_id: 4, forbidden_vehicles: [7] }] } as unknown as SurgeRequest;
+  const native = nativeSolveRequest(request, [{ vehicleId: 7, orderNos: ['A'], locked: true }]);
+  assert.deepEqual((native.request as unknown as Record<string, unknown>).initial_routes, []);
+});
+
+test('duplicate display references seed distinct deliveries only with explicit IDs',()=>{
+  const request={vehicles:[{id:7}],tasks:[{id:4,ref:'REPEAT'},{id:8,ref:'REPEAT'}],
+    requests:[{id:12,delivery_task_id:4},{id:40,delivery_task_id:8}]} as unknown as SurgeRequest;
+  assert.throws(()=>nativeSolveRequest(request,[{vehicleId:7,orderNos:['REPEAT','REPEAT']}]),/Ambiguous/);
+  const native=nativeSolveRequest(request,[{vehicleId:7,orderNos:['REPEAT','REPEAT'],requestIds:[40,12]}]);
+  assert.deepEqual((native.request as unknown as Record<string,unknown>).initial_routes,[{vehicle_id:0,request_ids:[1,0]}]);
+});
+
 test('native Surge solves a filtered day with an excluded vehicle and locked reorder',
   { skip: !process.env.CURSUS_TEST_SURGE_BIN }, async () => {
     const request: SurgeRequest = {
@@ -71,3 +86,11 @@ test('native Surge solves a filtered day with an excluded vehicle and locked reo
       assert.deepEqual(solution.unassigned, []);
     } finally { await rm(scratch, { recursive: true, force: true }); }
   });
+
+test('operating profile duration is hard and application evidence never enters native JSON',()=>{
+ const limits={shift:{state:'configured',startSec:0,endSec:1000},maxTrips:{state:'configured',value:2},maxDistanceKm:{state:'configured',value:3},maxDurationSec:{state:'configured',value:500}} as const;
+ const request={config:{hard_max_duration:false},vehicles:[{id:7,ref:'PUBLIC',approved_operating:limits,operating_limits:limits,approved_capacity:[1000,10],shift_early:0,shift_late:1000,max_trips:2,max_distance:3000,max_duration:500}],tasks:[],requests:[]} as unknown as SurgeRequest;
+ const before=structuredClone(request),native=nativeSolveRequest(request).request;
+ assert.equal(native.config.hard_max_duration,true);assert.equal(native.vehicles[0]!.approved_operating,undefined);assert.equal(native.vehicles[0]!.operating_limits,undefined);assert.equal(native.vehicles[0]!.approved_capacity,undefined);
+ assert.equal(native.vehicles[0]!.shift_early,0);assert.equal(native.vehicles[0]!.max_duration,500);assert.deepEqual(request,before);
+});

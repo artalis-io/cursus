@@ -1,3 +1,8 @@
+import {costReview} from './cost-review.js';
+import {loadTariff as costReviewTariff} from './cost.js';
+import {undoInstructionEdit} from './change-review.js';
+import {legacyLibraryPlan} from './library.js';
+import {solveBudget} from './solve-budget.js';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import fastifyMultipart from '@fastify/multipart';
@@ -21,11 +26,14 @@ import { AuthService, cookieValue } from './auth.js';
  * running in parallel and OOMing the single process. */
 const importSem = new Semaphore(config.maxConcurrentImports);
 import { comparePlans } from './plan/compare.js';
+import { tripPermutation } from './plan/identity.js';
 import { weekSummary } from './plan/week.js';
 import { importSummary, rawSample, canonicalSample } from './data/import.js';
 import { sageReachable, narratePlan, narrateComparison, type Lang } from './sage.js';
 import { loadTariff } from './cost.js';
 import { planToCsv, planToRouteSheetHtml, planToRoutesCsv, planToHandoffJson } from './export.js';
+import { legacyHandoff, exportFilename } from './handoff.js';
+import { planDigest } from './state/plan-workflow.js';
 import { magicLinkConfirmation, magicLinkLanguage, registerMagicLinkFormParser } from './magic-link.js';
 import { registerWorkspaceBranding } from './workspace-branding.js';
 import { RateLimiter } from './ratelimit.js';
@@ -33,12 +41,14 @@ import { CATALOG, suggestMapping, type Entity } from './data/catalog.js';
 import { newUploadPath, uploadPath, sampleUpload, runIngestPreview, runGeocode, extFromName, type Mapping } from './data/onboard.js';
 import type { Plan } from './types.js';
 import { buildInfo } from './build-info.js';
+import { registerAccessControl, viewIdentity } from './access-control.js';
+import { registerScenarioPreconditions,expectedRevision } from './revisions.js';
+import { rolePermissions } from './roles.js';
 
 const ENTITIES: Entity[] = ['orders', 'vehicles', 'routes'];
 
 const app = Fastify({ logger: { level: 'info' }, bodyLimit: 4 * 1024 * 1024 });
 registerMagicLinkFormParser(app);
-registerWorkspaceBranding(app, config.authTenantName);
 const auth = config.authRequired ? new AuthService({
   databasePath: config.authDatabase,
   allowedEmailsFile: config.authAllowedEmailsFile,
@@ -85,20 +95,12 @@ app.addHook('onRequest', (req, reply, done) => {
 
 // Browser sessions are tenant memberships, not bearer tokens in JavaScript.
 // Static assets, health and the login exchange stay public; application APIs
-// and map tiles require an active admin session when auth is enabled.
-app.addHook('onRequest', (req, reply, done) => {
-  if (!auth) return done();
-  const publicPath = req.url.startsWith('/api/health') || req.url.startsWith('/api/auth/');
-  const protectedPath = req.url.startsWith('/api/') || req.url.startsWith('/tiles');
-  if (publicPath || !protectedPath) return done();
-  const principal = auth.authenticate(cookieValue(req.headers.cookie, 'cursus_session'));
-  if (!principal) { reply.code(401).send({ error: 'authentication required' }); return; }
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
-    const origin = req.headers.origin;
-    if (origin !== config.authPublicOrigin) { reply.code(403).send({ error: 'invalid request origin' }); return; }
-  }
-  done();
-});
+// and map tiles require a tenant membership; mutations additionally require Admin.
+registerAccessControl(app, auth ? { authenticate: token => auth.authenticate(token),
+  audit: (principal, detail) => auth.recordAccessAudit(principal, detail),
+  tenantId: config.authTenantId, publicOrigin: config.authPublicOrigin } : undefined);
+registerWorkspaceBranding(app, config.authTenantName);
+registerScenarioPreconditions(app, id => store.getScenario(id) ?? null);
 
 // Per-IP rate limit. The API surface uses the standard bucket; the tile proxy
 // gets its own, more generous bucket (was unthrottled). Health is exempt.
@@ -125,7 +127,7 @@ const vehicleInfo = loadVehicleInfo();
 function buildBaseline(dayId: string, label: string): Plan {
   const scenario = store.ensureBaseScenario(dayId, label);
   const day = loadDay(dayId);
-  const plan = mapSolutionToPlan({
+  const plan = mapSolutionToPlan({ fleet:{vehicles:day.request.vehicles,complete:true},
     day, request: day.request, solution: day.solution,
     enrichment: day.enrichment, vehicleInfo,
     scenarioId: scenario.id, scenarioRevision: 0,
@@ -178,10 +180,11 @@ app.post<{ Querystring: { token?: string } }>('/api/auth/verify', async (req, re
 });
 app.get('/api/auth/me', async (req, reply) => {
   reply.header('Cache-Control', 'private, no-store');
-  if (!auth) return { email: 'local@cursus', tenantId: 'local', tenantName: config.authTenantName, role: 'admin', build: buildInfo };
+  if (!auth) return { email: 'local@cursus', tenantId: 'local', tenantName: config.authTenantName, role: 'admin', permissions: rolePermissions.admin.filter(p => p !== 'role.preview' && p !== 'plan.review' && p !== 'plan.approve' && !p.startsWith('profile.') && !p.startsWith('handoff.')), solveLimits:{maxSeconds:config.maxSolveSeconds}, build: buildInfo };
   const principal = auth.authenticate(cookieValue(req.headers.cookie, 'cursus_session'));
   if (!principal) return reply.code(401).send({ error: 'authentication required' });
-  return { ...principal, tenantName: config.authTenantName, build: buildInfo };
+  const identity = viewIdentity(principal, req.headers.cookie);
+  return { ...identity, permissions: identity.permissions.filter(p => p !== 'plan.review' && p !== 'plan.approve' && !p.startsWith('profile.') && !p.startsWith('handoff.')), tenantName: config.authTenantName, solveLimits:{maxSeconds:config.maxSolveSeconds}, build: buildInfo };
 });
 app.post('/api/auth/logout', async (req, reply) => {
   if (auth && req.headers.origin !== config.authPublicOrigin) return reply.code(403).send({ error: 'invalid request origin' });
@@ -196,6 +199,8 @@ app.get('/api/config', async () => {
     cost: { available: true, currency: tariff.currency, source: tariff.source },
   };
 });
+// Approval history requires the shared transactional runtime, never JSON files.
+app.get('/api/plans/:id/workflow', async (_req, reply) => reply.code(404).send({ error: 'Plan approval requires the stateful runtime.' }));
 
 app.get('/api/days', async () => allDayIds().map((d) => {
   const plan = store.getPlan(`${d.id}-baseline`);
@@ -225,6 +230,15 @@ app.post<{ Body: { day?: string; from?: string; removeVehicleId?: number; label?
   return reply.code(400).send({ error: 'day or from required' });
 });
 
+/* Remove one exact instruction; immutable base scenarios are never forked. */
+app.post<{Params:{id:string};Body:unknown}>('/api/scenarios/:id/undo-instruction',async(req,reply)=>{
+  const current=store.getScenario(req.params.id);
+  if(!current)return reply.code(404).send({error:'scenario not found'});
+  if(current.revision!==expectedRevision(req.headers)||current.supersededBy)return reply.code(409).send({error:'Scenario changed. Reload before undoing it.'});
+  // No await between the precondition read and this synchronous legacy write.
+  try{return store.editScenario(current.id,undoInstructionEdit(current,req.body));}
+  catch(error){return reply.code(409).send({error:(error as Error).message});}
+});
 /* Apply a manual dispatcher edit (pin/forbid/remove-vehicle...). Forks an
  * editable copy from an immutable base so the baseline is never mutated; edits
  * an existing copy in place. Returns the (possibly new) scenario. */
@@ -264,6 +278,11 @@ app.post<{ Params: { id: string }; Body: { edits?: unknown; label?: string } }>(
   }
 });
 
+app.post<{Params:{id:string};Body:{planId?:unknown;selectionVersion?:unknown;acknowledgeIncomplete?:unknown}}>('/api/scenarios/:id/select-plan',async(req,reply)=>{
+ const b=req.body,revision=expectedRevision(req.headers);
+ if(revision===null||typeof b?.planId!=='string'||!b.planId||!Number.isSafeInteger(b.selectionVersion)||Number(b.selectionVersion)<0||b.acknowledgeIncomplete!==undefined&&typeof b.acknowledgeIncomplete!=='boolean')return reply.code(400).send({error:'Plan identity, selection version and revision required.'});
+ try{return store.selectPlan(req.params.id,revision,b.planId,Number(b.selectionVersion),b.acknowledgeIncomplete===true);}catch(e){return reply.code(409).send({error:(e as Error).message});}
+});
 app.get<{ Params: { id: string } }>('/api/scenarios/:id', async (req, reply) => {
   const s = store.getScenario(req.params.id);
   if (!s) return reply.code(404).send({ error: 'scenario not found' });
@@ -289,6 +308,7 @@ app.get<{ Params: { id: string } }>('/api/scenarios/:id/plans', async (req, repl
 /* ---- Scenario workspace (what-if): list a day's scenarios with their latest
  * result, rename, and delete copies. ---- */
 app.get<{ Querystring: { day?: string } }>('/api/scenarios', async (req, reply) => {
+  reply.header('Cache-Control','private, no-store');
   const day = req.query.day;
   if (!day) return reply.code(400).send({ error: 'day query param required' });
   // A what-if is worth listing once it has a result to compare (or it's the
@@ -297,7 +317,9 @@ app.get<{ Querystring: { day?: string } }>('/api/scenarios', async (req, reply) 
     const latest = store.latestPlanForScenario(s.id);
     const changesCount = s.removedVehicleIds.length + s.pins.length + s.forbids.length + s.vehicleOverrides.length + s.sequences.length;
     return {
-      id: s.id, label: s.label, kind: s.kind, revision: s.revision, changesCount,
+      id: s.id, label: s.label, kind: s.kind, revision: s.revision, createdAt:s.createdAt,changesCount,
+      latestResult:latest?legacyLibraryPlan(latest,s,latest.id):null,
+      selectedResult:(()=>{const p=store.getPlan(s.selectedPlanId??s.manualPlanId??'');return p&&p.scenarioId===s.id?legacyLibraryPlan(p,s,latest?.id):null;})(),
       latest: latest ? {
         planId: latest.id, createdAt: latest.createdAt,
         servedOrders: latest.stats.servedOrders, totalOrders: latest.stats.totalOrders,
@@ -343,7 +365,9 @@ app.post<{ Params: { id: string }; Body: { budgetSec?: number; objective?: strin
   const scenario = store.getScenario(req.params.id);
   if (!scenario) return reply.code(404).send({ error: 'scenario not found' });
   if (!hasSolveCapacity()) return reply.code(503).send({ error: 'solver busy, retry shortly' });
-  const budget = Math.max(5, Math.min(600, req.body?.budgetSec ?? config.solveTimeSeconds));
+  let budget:number;
+  try{budget=Math.min(config.maxSolveSeconds,Math.max(5,solveBudget(req.body?.budgetSec,config.solveTimeSeconds,config.maxSolveSeconds)));}
+  catch(error){return reply.code(400).send({error:(error as Error).message});}
   const objective: Objective = req.body?.objective === 'distance' ? 'distance' : 'vehicles';
   const fullBudget = req.body?.fullBudget === true;
   const job = store.createJob(scenario.id, scenario.revision);
@@ -370,27 +394,29 @@ app.delete<{ Params: { id: string } }>('/api/jobs/:id', async (req, reply) => {
 
 /* ---- Plans ---- */
 // List saved plans (baseline + persisted live plans), optionally by day, for reopen.
-app.get<{ Querystring: { day?: string } }>('/api/plans', async (req) => {
+app.get<{ Querystring: { day?: string } }>('/api/plans', async (req,reply) => {
+  reply.header('Cache-Control','private, no-store');
   const out = [];
   for (const p of store.plans.values()) {
     const sc = store.getScenario(p.scenarioId);
     if (req.query.day && sc?.day !== req.query.day) continue;
-    out.push({
-      id: p.id, scenarioId: p.scenarioId, day: sc?.day ?? null,
-      label: sc?.label ?? p.scenarioId, source: p.source, createdAt: p.createdAt,
-      termination: p.provenance.termination,
-      servedOrders: p.stats.servedOrders, totalOrders: p.stats.totalOrders,
-      vehiclesUsed: p.stats.vehiclesUsed, totalDistanceKm: p.stats.totalDistanceKm,
-    });
+    out.push(legacyLibraryPlan(p,sc,store.latestPlanForScenario(p.scenarioId)?.id));
   }
   out.sort((a, b) => (a.source === 'saved' ? 0 : 1) - (b.source === 'saved' ? 0 : 1) || a.createdAt.localeCompare(b.createdAt));
   return out;
 });
 
-app.get<{ Params: { id: string } }>('/api/plans/:id', async (req, reply) => {
+app.get<{Params:{id:string}}>('/api/plans/:id/cost-breakdown',async(req,reply)=>{
+  reply.header('Cache-Control','private, no-store');
+  const plan=store.getPlan(req.params.id);if(!plan)return reply.code(404).send({error:'plan not found'});
+  return costReview(plan,{currentTariff:costReviewTariff(),currentScenarioRevision:store.getScenario(plan.scenarioId)?.revision});
+});
+app.get<{ Params: { id: string };Querystring:{geometry?:string} }>('/api/plans/:id', async (req, reply) => {
+  if(req.query.geometry!==undefined&&req.query.geometry!=='stored')return reply.code(400).send({error:'geometry must be stored or omitted.'});
   const plan = store.getPlan(req.params.id);
   if (!plan) return reply.code(404).send({ error: 'plan not found' });
-  try { await fillPlanGeometry(plan); } catch (e) { app.log.warn(`geometry fill: ${(e as Error).message}`); }
+  reply.header('Cache-Control','private, no-store');
+  if(req.query.geometry!=='stored')try { await fillPlanGeometry(plan); } catch (e) { app.log.warn(`geometry fill: ${(e as Error).message}`); }
   return plan;
 });
 
@@ -398,40 +424,30 @@ app.get<{ Params: { id: string } }>('/api/plans/:id', async (req, reply) => {
 function dayLabelForPlan(plan: Plan): string {
   return DAYS.find((d) => d.isoDate === plan.day)?.label ?? plan.day;
 }
-app.get<{ Params: { id: string } }>('/api/plans/:id/export.csv', async (req, reply) => {
-  const plan = store.getPlan(req.params.id);
-  if (!plan) return reply.code(404).send({ error: 'plan not found' });
-  reply.header('content-type', 'text/csv; charset=utf-8');
-  reply.header('content-disposition', `attachment; filename="otto-plan-${plan.day}-${plan.id}.csv"`);
-  return reply.send(planToCsv(plan));
-});
-app.get<{ Params: { id: string } }>('/api/plans/:id/routesheet.html', async (req, reply) => {
-  const plan = store.getPlan(req.params.id);
-  if (!plan) return reply.code(404).send({ error: 'plan not found' });
-  reply.header('content-type', 'text/html; charset=utf-8');
-  return reply.send(planToRouteSheetHtml(plan, dayLabelForPlan(plan)));
-});
-// Outbound handoff: the tuned plan in the customer's route schema (re-importable)
-// + a clean structured dispatch-plan document. plan.day is the ISO date.
-app.get<{ Params: { id: string } }>('/api/plans/:id/routes.csv', async (req, reply) => {
-  const plan = store.getPlan(req.params.id);
-  if (!plan) return reply.code(404).send({ error: 'plan not found' });
-  reply.header('content-type', 'text/csv; charset=utf-8');
-  reply.header('content-disposition', `attachment; filename="otto-routes-${plan.day}.csv"`);
-  return reply.send(planToRoutesCsv(plan, plan.day));
-});
-app.get<{ Params: { id: string } }>('/api/plans/:id/handoff.json', async (req, reply) => {
-  const plan = store.getPlan(req.params.id);
-  if (!plan) return reply.code(404).send({ error: 'plan not found' });
-  reply.header('content-disposition', `attachment; filename="cursus-dispatch-plan-${plan.day}.json"`);
-  return planToHandoffJson(plan, plan.day);
-});
+for (const kind of ['export.csv', 'routes.csv', 'routesheet.html', 'handoff.json'] as const) {
+  app.get<{ Params: { id: string }; Querystring: { approval?: string } }>(`/api/plans/:id/${kind}`, async (req, reply) => {
+    reply.header('Cache-Control', 'private, no-store, max-age=0');
+    reply.header('X-Content-Type-Options', 'nosniff');
+    if (req.query.approval !== undefined && req.query.approval !== 'required') return reply.code(400).send({ error: 'approval must be required or omitted' });
+    const plan = store.getPlan(req.params.id);
+    if (!plan) return reply.code(404).send({ error: 'plan not found' });
+    if (req.query.approval === 'required') return reply.code(409).send({ error: 'Shared approval is unavailable in the legacy runtime.' });
+    const metadata = legacyHandoff(plan, store.getScenario(plan.scenarioId), planDigest(plan));
+    const html = kind === 'routesheet.html', json = kind === 'handoff.json';
+    reply.type(html ? 'text/html; charset=utf-8' : json ? 'application/json' : 'text/csv; charset=utf-8');
+    reply.header('X-Cursus-Export-Status', metadata.status);
+    reply.header('Content-Disposition', `${html ? 'inline' : 'attachment'}; filename="${exportFilename(plan.id, metadata.status, kind)}"`);
+    // Legacy storage is synchronous: read, classify and render without yielding.
+    return reply.send(kind === 'export.csv' ? planToCsv(plan, metadata) : kind === 'routes.csv' ? planToRoutesCsv(plan, plan.day, metadata)
+      : html ? planToRouteSheetHtml(plan, dayLabelForPlan(plan), metadata) : JSON.stringify(planToHandoffJson(plan, plan.day, metadata)));
+  });
+}
 
 /* Live re-evaluation of one vehicle trip under a proposed stop order, WITHOUT a
  * re-solve. The browser lacks the N^2 travel matrix and the (confidential) tariff,
  * so it posts the proposed order here and gets back the recomputed trip (times,
  * distance, cost) for an honest reorder preview. See plan/evaluate.ts. */
-app.post<{ Params: { id: string }; Body: { vehicleId?: number; tripIndex?: number; startSec?: number; reloadSecAfter?: number; orderNos?: unknown } }>(
+app.post<{ Params: { id: string }; Body: { vehicleId?: number; tripIndex?: number; startSec?: number; reloadSecAfter?: number; orderNos?: unknown;requestIds?:unknown } }>(
   '/api/plans/:id/evaluate', async (req, reply) => {
     const plan = store.getPlan(req.params.id);
     if (!plan) return reply.code(404).send({ error: 'plan not found' });
@@ -444,9 +460,8 @@ app.post<{ Params: { id: string }; Body: { vehicleId?: number; tripIndex?: numbe
     const tripIndex = typeof b.tripIndex === 'number' ? b.tripIndex : 0;
     const srcTrip = vehicle.trips.find((tr) => tr.index === tripIndex) ?? vehicle.trips[0];
     // the proposed order must be a permutation of the trip's existing orders
-    const have = new Set((srcTrip?.stops ?? []).map((s) => s.orderNo));
     const want = b.orderNos as string[];
-    if (!srcTrip || want.length !== have.size || !want.every((o) => have.has(o)))
+    if (!srcTrip || !tripPermutation(srcTrip.stops,want,b.requestIds))
       return reply.code(400).send({ error: 'orderNos must be a permutation of the trip stops' });
     // plan.day is the ISO date; loadDay wants the day id (builtin or uploaded).
     const dayId = allDayIds().find((d) => d.isoDate === plan.day)?.id;
@@ -457,7 +472,7 @@ app.post<{ Params: { id: string }; Body: { vehicleId?: number; tripIndex?: numbe
       startSec: typeof b.startSec === 'number' ? b.startSec : srcTrip.startSec,
       tripCountOnVehicle: vehicle.trips.length,
       reloadSecAfter: typeof b.reloadSecAfter === 'number' ? b.reloadSecAfter : srcTrip.reloadSecAfter,
-      orderNos: want, vehicleInfo,
+      orderNos: want,...(Array.isArray(b.requestIds)?{requestIds:b.requestIds as number[]}:{}), vehicleInfo,
     });
     return { trip };
   },

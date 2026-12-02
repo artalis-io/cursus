@@ -42,8 +42,11 @@ ports, disposable PostgreSQL and S3-compatible storage, test-only credentials,
 and two replicas of the production image. It uses the real entrypoint, enables
 magic-link authentication, disables provider delivery and never reads `.env`.
 The browser obtains its link from the isolated transactional outbox and follows
-the real GET/confirmation-form POST flow. No application HTTP responses are mocked.
-The immediate-click test holds and releases a real edit request to expose races.
+the real GET/confirmation-form POST flow. Successful workflow checks use the real
+HTTP handlers, shared persistence and native executables. Layout and failure-path tests can supply long lists,
+hold requests or inject malformed/error responses in the browser; those injections
+do not replace the native end-to-end checks. The immediate-click test holds and
+releases a real edit request to expose races.
 
 Temporary files and services are removed on completion or handled interruption;
 the locally built image is retained. Concurrent runs use separate ports,
@@ -51,6 +54,16 @@ projects, databases, buckets, credentials and browser-artifact directories.
 A missing prerequisite or a port conflict fails the run instead of changing
 another deployment. The fixture refuses to seed a nonempty database and never
 truncates existing tables.
+
+## Native loading contract
+
+The acceptance runner also executes the pinned OTTO CLI contract and independent
+physical-witness replay in the exact production image. Its fixture/oracle mounts
+are read-only, and no production application endpoint enables hard loading.
+`native_loading` records the tested executable checksum and must agree with
+`runtime.native.surge`. Loading-fact upload, admission, peer retrieval and honest
+EN/HU Not evaluated display are covered through the real API/browser. See
+[loading preparation](loading-preparation.md) for the activation boundary.
 
 ## What must pass
 
@@ -78,7 +91,7 @@ truncates existing tables.
   Long and missing display-name edge cases are simulated by changing only that
   field in an otherwise real authenticated response; no switching is enabled.
 
-The eight browser tests run without retries. Any failure, flaky result or skipped
+The acceptance tests run without retries. Any failure, flaky result or skipped
 test blocks acceptance. CI builds the production image on Linux AMD64 and runs
 this suite alongside the existing unit, concurrency and fencing tests. The
 aggregate **release** check requires every job to succeed. Repository branch
@@ -89,6 +102,8 @@ interleaved planning days. Its checks reject the older pre-PR-21 image at fixtur
 validation, before it can receive a passing report.
 
 ## Enforced deployment gate
+
+The current suite contains 121 browser checks, plus the native loading contract. Its browser command has a 20-minute aggregate budget, with 25 minutes for the CI job including image preparation. Individual browser tests retain their 120-second limit, assertions, and zero-retry policy; skips and flaky results still block acceptance.
 
 Use a clean checkout for release evidence. Development runs record a dirty
 checkout, but the deployment gate rejects such reports. A stale passing report
@@ -178,3 +193,13 @@ Add one focused regression for each new production defect. Keep dependency
 upgrades, schema changes and behavior changes in separate reviews. A passing
 small fixture proves its invariants; larger workload quality and failure recovery
 need their own recorded evidence.
+
+
+## Opt-in hard-loading certification
+
+Run the full suite a second time with `--hard-loading` before considering
+activation. CI executes both configurations. The report records
+`hard_loading_enabled`; configuration is part of the certification, not just
+image identity. Neither command changes production. See
+[hard loading](hard-loading-enforcement.md) for durable source/scenario
+requirements, rollback compatibility and native evidence boundaries.
