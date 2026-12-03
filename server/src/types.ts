@@ -12,6 +12,9 @@ export interface SurgeTask {
   service_seconds: number;
   demand: number[]; // [weight_kg, pallets]
   ref: string; // order_no
+  // Shared drop: consecutive stops of one trip with the same nonzero group are
+  // unloaded once, after the last of them (see plan/schedule.ts sameDrop).
+  service_group?: number;
 }
 
 export interface SurgeRequestVehicle {
@@ -33,6 +36,9 @@ export interface SurgeRequestVehicle {
   max_trips?: number;
   max_distance?: number;  // meters
   max_duration?: number;  // seconds
+  // May leave later than shift_early when that shortens the duty; max_duration
+  // then counts from the actual departure (Surge flexible_departure).
+  flexible_departure?: boolean;
 }
 
 export interface SurgeRequestDef {
@@ -127,6 +133,7 @@ export interface PlanStop {
   lateBySec: number;    // max(0, arrival - tw_late)
   requiresTailLift: boolean | null;
   maxTonnage: number | null; // max vehicle GVW (t) that can access
+  sharedDrop?: boolean; // unloaded together with its neighbour(s) at one drop
 }
 
 export interface PlanTrip {

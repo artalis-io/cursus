@@ -1,5 +1,5 @@
 import {withPlanningEvidence} from '../planning-evidence.js';
-import {planningWindows,windowLateSeconds,windowContains} from '../time-windows.js';
+import {windowContains} from '../time-windows.js';
 import {captureFleet,type FleetSource} from './fleet-snapshot.js';
 import {captureCosting} from '../cost-review.js';
 import {loadingSnapshot} from '../loading.js';
@@ -12,7 +12,7 @@ import type { LoadedDay, OrderInfo, VehicleInfo } from '../data/dataset.js';
 import { vehicleInfoFor } from '../data/dataset.js';
 import { colorForIndex } from '../colors.js';
 import { metersToKm } from '../units.js';
-import { makeLeg, waitSec } from './schedule.js';
+import { makeLeg, waitSec, replayTrip } from './schedule.js';
 import { loadTariff, vehicleCostFor, tripCost,reconcileTripCosts, type Tariff } from '../cost.js';
 import { grossTonnage, hasTailLift } from './access.js';
 
@@ -36,6 +36,10 @@ export function classifyUnassigned(
   if (info?.maxTonnage != null && fleet.minTonnage > info.maxTonnage + 0.01) return 'OVERSIZE';
   return 'CONSTRAINED';
 }
+
+/** Seconds of disagreement tolerated between Surge's times and the replay
+ * (both sum the same matrix entries; only float rounding may differ). */
+export const TIMING_TOL_SEC = 1e-3;
 
 export interface MapInputs {
   fleet?:FleetSource;
@@ -88,10 +92,21 @@ export function mapSolutionToPlan(inp: MapInputs): Plan {
 
     const trips: PlanTrip[] = tripIdx.map((ti) => {
       const stopsRaw = byTrip.get(ti)!;
-      let prevLoc = depotLoc;
-      let loadKg = 0, loadPallets = 0, tripMeters = 0;
+      // Independent replay of the trip from the matrix and the published rule
+      // (windows bound the unloading start; a shared drop is unloaded once).
+      // Surge's reported times must agree with it; any disagreement, missed
+      // window, shift or duty overrun invalidates the plan below.
+      const tasks = stopsRaw.map((s) => taskById.get(s.task_id));
+      const known = tasks.every((t) => t !== undefined);
+      const first0 = stopsRaw[0];
+      const firstTask = tasks[0];
+      const tripStart = first0 && firstTask ? first0.arrival - leg.durSec(depotLoc, firstTask.location_id) : 0;
+      const replay = known ? replayTrip(leg, depotLoc, tripStart, tasks as SurgeTask[]) : null;
+      if (!known) violations.push({ type: 'UNKNOWN_TASK', vehicle_id: route.vehicle_id, trip: ti });
+      let loadKg = 0, loadPallets = 0;
       const stops: PlanStop[] = stopsRaw.map((s, i) => {
-        const task = taskById.get(s.task_id);
+        const task = tasks[i];
+        const r = replay?.stops[i];
         const loc = task ? request.locations[task.location_id] : undefined;
         const lon = loc?.x ?? 0, lat = loc?.y ?? 0;
         const orderNo = task?.ref ?? String(s.task_id);
@@ -99,16 +114,20 @@ export function mapSolutionToPlan(inp: MapInputs): Plan {
         const weightKg = task?.demand[0] ?? 0;
         const pallets = task?.demand[1] ?? 0;
         loadKg += weightKg; loadPallets += pallets;
-        const travelToSec = task ? leg.durSec(prevLoc, task.location_id) : 0;
-        tripMeters += task ? leg.distM(prevLoc, task.location_id) : 0;
-        if (task) prevLoc = task.location_id;
         const twLate = task?.tw_late ?? 0;
-        const windows=task?planningWindows(task):[{early:0,late:0}];
-        const lateBySec = windowLateSeconds(s.service_start,windows);
-        if (task?.time_windows?!windowContains(s.service_start,windows):lateBySec>1) violations.push({ type: 'HARD_TW', vehicle_id: route.vehicle_id, request_id: s.request_id, actual: s.arrival, limit: twLate });
+        const lateBySec = r?.lateBySec ?? 0;
+        if (r) {
+          const drift = Math.max(Math.abs(s.arrival - r.arrival), Math.abs(s.service_start - r.serviceStart), Math.abs(s.departure - r.departure));
+          if (drift > TIMING_TOL_SEC) violations.push({ type: 'TIMING', vehicle_id: route.vehicle_id, request_id: s.request_id, orderNo, drift });
+          // The replay starts unloading inside a window unless every window had closed.
+          if (!windowContains(r.serviceStart, r.windows) && lateBySec > TIMING_TOL_SEC)
+            violations.push({ type: 'HARD_TW', vehicle_id: route.vehicle_id, request_id: s.request_id, actual: r.serviceStart, limit: twLate });
+        }
         if (info?.requiresTailLift && (!rv || !hasTailLift(rv, inp.vehicleInfo))) violations.push({ type: 'TAIL_LIFT', vehicle_id: route.vehicle_id, request_id: s.request_id, orderNo });
         if (info?.maxTonnage != null && (tonnage == null || tonnage > info.maxTonnage))
           violations.push({ type: 'VEHICLE_SIZE', vehicle_id: route.vehicle_id, request_id: s.request_id, orderNo, actual: tonnage, limit: info.maxTonnage });
+        // Shown as Surge reported them; the replay above only verifies them.
+        const arrivalSec = s.arrival, serviceStartSec = s.service_start, departureSec = s.departure;
         return {
           requestId: s.request_id,
           orderId: info?.id ?? null,
@@ -117,30 +136,28 @@ export function mapSolutionToPlan(inp: MapInputs): Plan {
           city: info?.city ?? null,
           lon, lat, seq: i + 1,
           type: s.type,
-          arrivalSec: s.arrival,
-          serviceStartSec: s.service_start,
-          departureSec: s.departure,
-          ...(task?.time_windows?{timeWindows:windows}:{}),
+          arrivalSec,
+          serviceStartSec,
+          departureSec,
+          ...(task?.time_windows&&r?{timeWindows:r.windows}:{}),
           twStartSec: task?.tw_early ?? 0,
           twEndSec: twLate,
           pallets, weightKg,
-          serviceMin: task ? Math.round(task.service_seconds / 60) : 0,
-          waitSec: waitSec(s.arrival, s.service_start),
-          travelToSec,
+          // Time actually spent unloading here: 0 for a drop member that is not last.
+          serviceMin: Math.round((departureSec - serviceStartSec) / 60),
+          waitSec: waitSec(arrivalSec, serviceStartSec),
+          travelToSec: r?.travelToSec ?? 0,
           lateBySec,
           requiresTailLift: info?info.requiresTailLift:false,
           maxTonnage: info?.maxTonnage ?? null,
+          ...(r?.sharedDrop ? { sharedDrop: true } : {}),
         };
       });
-      // close the trip back to depot
-      tripMeters += prevLoc !== depotLoc ? leg.distM(prevLoc, depotLoc) : 0;
-      const first = stops[0];
-      const last = stops[stops.length - 1];
-      const startSec = first ? first.arrivalSec - first.travelToSec : 0;
-      const endSec = last ? last.departureSec + leg.durSec(prevLoc, depotLoc) : startSec;
+      const startSec = stopsRaw.length ? tripStart : 0;
+      const endSec = replay?.endSec ?? startSec;
       if (loadKg > capKg + 1) violations.push({ type: 'CAPACITY', dimension: 'kg', vehicle_id: route.vehicle_id, trip: ti, actual: loadKg, limit: capKg });
       if (loadPallets > capPal + 1e-6) violations.push({ type: 'CAPACITY', dimension: 'pallets', vehicle_id: route.vehicle_id, trip: ti, actual: loadPallets, limit: capPal });
-      const tripKm = metersToKm(tripMeters);
+      const tripKm = metersToKm(replay?.meters ?? 0);
       return {
         index: ti, startSec, endSec,
         distanceKm: tripKm,
@@ -151,6 +168,22 @@ export function mapSolutionToPlan(inp: MapInputs): Plan {
         geometry: null,
       };
     });
+    // Duty: the first trip leaves no earlier than the shift start, each later
+    // trip after the previous return plus reload, the last return by shift end,
+    // and the whole day within max_duration.
+    if (rv && trips.length) {
+      const reload = rv.trip_reload_seconds ?? 0;
+      if (rv.shift_early != null && trips[0]!.startSec < rv.shift_early - TIMING_TOL_SEC)
+        violations.push({ type: 'SHIFT', vehicle_id: route.vehicle_id, actual: trips[0]!.startSec, limit: rv.shift_early });
+      for (let i = 1; i < trips.length; i++)
+        if (trips[i]!.startSec < trips[i - 1]!.endSec + reload - TIMING_TOL_SEC)
+          violations.push({ type: 'RELOAD', vehicle_id: route.vehicle_id, trip: trips[i]!.index, actual: trips[i]!.startSec - trips[i - 1]!.endSec, limit: reload });
+      const end = trips[trips.length - 1]!.endSec;
+      if (rv.shift_late != null && end > rv.shift_late + TIMING_TOL_SEC)
+        violations.push({ type: 'SHIFT', vehicle_id: route.vehicle_id, actual: end, limit: rv.shift_late });
+      if (rv.max_duration != null && rv.max_duration > 0 && end - trips[0]!.startSec > rv.max_duration + TIMING_TOL_SEC)
+        violations.push({ type: 'DURATION', vehicle_id: route.vehicle_id, actual: end - trips[0]!.startSec, limit: rv.max_duration });
+    }
     // reload dwell = gap between a trip's depot return and the next trip's departure
     for (let i = 0; i < trips.length - 1; i++) {
       trips[i]!.reloadSecAfter = Math.max(0, trips[i + 1]!.startSec - trips[i]!.endSec);

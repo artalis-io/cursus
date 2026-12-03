@@ -214,3 +214,24 @@ test('manual tariffs preserve native distance rounding while physical distance r
     assert.equal(out.vehicles.flatMap(v=>v.trips).reduce((sum,t)=>sum+t.cost,0),out.cost.total);
   }
 });
+
+test('shared drop: consecutive members of one group are unloaded once, as in the plan replay', () => {
+  const input = fixture();
+  input.request.tasks[1]!.location_id = 1;   // both orders go to one address
+  input.layout.routes = [{ vehicleId: 7, tripId: 'first', requestIds: [91, 92] }];
+  const timesFor = (group: number | undefined) => {
+    for (const t of input.request.tasks) t.service_group = group;
+    const out = evaluateManualLayout(input), trip = out.vehicles[0]!.trips[0]!;
+    assert.equal(out.validation.valid, true);
+    return [trip.stops.map(s => [s.arrivalSec, s.serviceStartSec, s.departureSec, s.sharedDrop ?? false]), trip.endSec];
+  };
+  // One unloading: the first member leaves when unloading starts.
+  assert.deepEqual(timesFor(5), [[[100, 100, 100, true], [100, 100, 160, true]], 260]);
+  // Without a group each order is unloaded separately, exactly as before.
+  assert.deepEqual(timesFor(undefined), [[[100, 100, 160, false], [160, 160, 220, false]], 320]);
+  // Separate trips: a reload ends the drop, so each visit pays in full.
+  for (const t of input.request.tasks) t.service_group = 5;
+  input.layout.routes = [{ vehicleId: 7, tripId: 'first', requestIds: [91] }, { vehicleId: 7, tripId: 'second', requestIds: [92] }];
+  const out = evaluateManualLayout(input);
+  assert.deepEqual(out.vehicles[0]!.trips.map(t => t.stops[0]!.departureSec - t.stops[0]!.serviceStartSec), [60, 60]);
+});

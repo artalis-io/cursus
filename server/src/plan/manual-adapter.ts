@@ -164,9 +164,10 @@ export function materializeManualPlan(parent: Plan, scenario: Scenario, input: M
         return { requestId: stop.requestId, orderId: row.id, orderNo: task.ref, customer: row.customer, city: row.city,
           lon: loc.x, lat: loc.y, seq: i+1, type: task.type, arrivalSec: stop.arrivalSec, serviceStartSec: stop.serviceStartSec,
           departureSec: stop.departureSec, ...(task.time_windows?{timeWindows:structuredClone(task.time_windows)}:{}), twStartSec: task.tw_early, twEndSec: task.tw_late, pallets: task.demand[1]!,
-          weightKg: task.demand[0]!, serviceMin: Math.round(task.service_seconds/60), waitSec: stop.waitSec,
+          weightKg: task.demand[0]!, serviceMin: Math.round((stop.departureSec-stop.serviceStartSec)/60), waitSec: stop.waitSec,
           travelToSec: input.request.travel.durations[previous*input.request.travel.location_count+task.location_id]!,
-          lateBySec: stop.lateSec, requiresTailLift: access.requiresTailLift, maxTonnage: access.maxTonnage };
+          lateBySec: stop.lateSec, requiresTailLift: access.requiresTailLift, maxTonnage: access.maxTonnage,
+          ...(stop.sharedDrop ? { sharedDrop: true } : {}) };
       }) }));
     return { id: v.vehicleId, ref: source.ref, vehicleClass: info.vehicleClass, isSubcontractor: info.isSubcontractor,
       tonnage: info.grossTonnage, hasTailLift: info.hasTailLift,

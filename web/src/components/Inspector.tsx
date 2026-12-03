@@ -63,7 +63,7 @@ function StopDetail({ stop, vehicle }: { stop: Stop; vehicle: Vehicle }) {
       <Separator />
       <Field label={t('inspector.weight')} value={kg(stop.weightKg)} />
       <Field label={t('inspector.pallets')} value={stop.unknownFacts?.includes('pallet_quantity')?t('preliminary.unknown'):plt(stop.pallets)} />
-      <Field label={t('inspector.serviceTime')} value={t('inspector.minN', { n: stop.serviceMin })} />
+      <Field label={t('inspector.serviceTime')} value={stop.sharedDrop ? t('inspector.sharedDropMin', { n: stop.serviceMin }) : t('inspector.minN', { n: stop.serviceMin })} />
       <Field label={t('inspector.travelTo')} value={t('inspector.minN', { n: Math.round(stop.travelToSec / 60) })} />
     </div>
   );

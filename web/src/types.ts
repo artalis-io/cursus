@@ -75,6 +75,7 @@ export interface Stop {
   lateBySec: number;
   requiresTailLift: boolean|null;
   maxTonnage: number | null;
+  sharedDrop?: boolean; // unloaded together with its neighbour(s) at one drop
 }
 
 export interface Trip {

@@ -1,5 +1,6 @@
 import {planningWindows,windowLateSeconds,windowContains} from '../time-windows.js';
 import {tripDeparture,stopTiming} from './timing.js';
+import {sameDrop} from './schedule.js';
 import { vehicleCostFor, tripCost, reconcileTripCosts, type Tariff } from '../cost.js';
 import type { SurgeRequest, SurgeTask } from '../types.js';
 import { assertManualLayout, type ManualLayout } from './manual.js';
@@ -35,7 +36,7 @@ export interface ManualEvaluatedTrip {
   tripId: string; startSec: number; endSec: number; distanceKm: number;
   loadKg: number; loadPallets: number; cost: number;
   stops: { requestId: number; taskId: number; arrivalSec: number; serviceStartSec: number;
-    departureSec: number; waitSec: number; lateSec: number }[];
+    departureSec: number; waitSec: number; lateSec: number; sharedDrop?: boolean }[];
 }
 export interface ManualEvaluation {
   physicalLoadingPending?:boolean;
@@ -122,8 +123,16 @@ export function evaluateManualLayout(input: ManualEvaluationInput): ManualEvalua
       const startSec = tripDeparture(anchor,previousEnd,trips.length?info.reloadSec:0);
       let time = startSec, position = 0, distance = 0, loadKg = 0, loadPallets = 0;
       const stops: ManualEvaluatedTrip['stops'] = [];
+      let previousTask: SurgeTask | undefined;
       for (const requestId of route.requestIds) {
         const task = taskFor(requestId), order = requests.get(requestId)!;
+        // Shared drop (plan/schedule.ts): the previous member is unloaded
+        // together with this one, so it leaves when its unloading starts.
+        if (sameDrop(previousTask, task)) {
+          const previous = stops.at(-1)!;
+          previous.departureSec = previous.serviceStartSec; previous.sharedDrop = true;
+          time = previous.departureSec;
+        }
         const requirements = input.requirements.get(requestId);
         need(requirements && (typeof requirements.requiresTailLift === 'boolean'||requirements.requiresTailLift===null&&!!input.planningEvidence) &&
           (requirements.maxTonnage === null || nonnegative(requirements.maxTonnage) && requirements.maxTonnage > 0), 'missing access evidence');
@@ -134,7 +143,8 @@ export function evaluateManualLayout(input: ManualEvaluationInput): ManualEvalua
         const arrivalSec = time + edge.duration;
         const {serviceStartSec,departureSec,waitSec}=stopTiming(arrivalSec,task.tw_early,task.service_seconds,planningWindows(task));
         stops.push({ requestId, taskId: task.id, arrivalSec, serviceStartSec, departureSec,
-          waitSec, lateSec: windowLateSeconds(serviceStartSec,planningWindows(task)) });
+          waitSec, lateSec: windowLateSeconds(serviceStartSec,planningWindows(task)),
+          ...(sameDrop(previousTask, task) ? { sharedDrop: true } : {}) });
         loadKg += task.demand[0]!; loadPallets += task.demand[1]!;
         if ((task.time_windows||task.tw_late>0)&&!windowContains(serviceStartSec,planningWindows(task))) issue('HARD_TW', requestId, { actual: serviceStartSec, limit: task.tw_late });
         if (requirements.maxTonnage !== null && (info.grossTonnage === null || info.grossTonnage > requirements.maxTonnage)) issue('VEHICLE_SIZE', requestId, { ...(info.grossTonnage === null ? {} : { actual: info.grossTonnage }), limit: requirements.maxTonnage });
@@ -142,7 +152,7 @@ export function evaluateManualLayout(input: ManualEvaluationInput): ManualEvalua
         const retained = layout.decisions[String(requestId)];
         if (order.allowed_vehicles?.length && !order.allowed_vehicles.includes(vehicleId) || order.forbidden_vehicles?.includes(vehicleId)
           || retained?.kind === 'unassigned' || retained?.kind === 'vehicle' && retained.vehicleId !== vehicleId) issue('ASSIGNMENT', requestId);
-        time = departureSec; position = task.location_id;
+        time = departureSec; position = task.location_id; previousTask = task;
       }
       const home = leg(position, 0); distance += home.distance; time += home.duration;
       need([loadKg, loadPallets, distance, time].every(nonnegative), 'non-finite trip result');

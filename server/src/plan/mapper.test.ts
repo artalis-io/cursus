@@ -145,7 +145,9 @@ test('native multi-trip mapping reconciles rounded trip costs with vehicle and p
 /* ------------------------------------------------------------------ */
 
 test('maps a multi-trip route: by-id vehicle lookup, trip grouping, legs, load, stats', () => {
-  const request = buildRequest();
+  // Windows that explain the reported waits; the plan checker replays every
+  // trip from the matrix, so the fixture's times must be physically consistent.
+  const request = buildRequest({ taskOver: { 1: { tw_early: 520 }, 3: { tw_early: 4010 } } });
   // Order references are display labels and may repeat across distinct tasks.
   request.tasks[1]!.ref = request.tasks[0]!.ref;
   // Vehicle 42 runs two trips: trip 0 visits tasks 1 then 2; trip 1 visits task 3.
@@ -160,7 +162,8 @@ test('maps a multi-trip route: by-id vehicle lookup, trip grouping, legs, load, 
         trip_count: 2,
         stops: [
           { request_id: 101, task_id: 1, type: 'delivery', trip_index: 0, arrival: 500, service_start: 520, departure: 1120 },
-          { request_id: 102, task_id: 2, type: 'delivery', trip_index: 0, arrival: 1300, service_start: 1300, departure: 1900 },
+          // 1120 + leg 1->2 (121) = 1241
+          { request_id: 102, task_id: 2, type: 'delivery', trip_index: 0, arrival: 1241, service_start: 1241, departure: 1841 },
           { request_id: 103, task_id: 3, type: 'delivery', trip_index: 1, arrival: 4000, service_start: 4010, departure: 4610 },
         ],
       },
@@ -200,7 +203,7 @@ test('maps a multi-trip route: by-id vehicle lookup, trip grouping, legs, load, 
 
   // --- waitSec = service_start - arrival (floored at 0).
   assert.equal(t0.stops[0]!.waitSec, 20);  // 520 - 500
-  assert.equal(t0.stops[1]!.waitSec, 0);   // 1300 - 1300
+  assert.equal(t0.stops[1]!.waitSec, 0);   // 1241 - 1241
   assert.equal(t1.stops[0]!.waitSec, 10);  // 4010 - 4000
 
   // --- loadKg / loadPallets summed from task demand per trip.
@@ -374,4 +377,113 @@ test('classifyUnassigned: infers the blocking reason, pin/lock first', () => {
   // otherwise generic (time window / routing)
   assert.equal(classifyUnassigned(undefined, { demand: [1, 1] }, null, bigFleet), 'CONSTRAINED');
   assert.equal(classifyUnassigned({ allowed_vehicles: [] }, { demand: [1, 1] }, null, bigFleet), 'CONSTRAINED'); // empty lock != pinned
+});
+
+/* ---- Independent timing replay and shared drops ----
+ * Matrix legs: 0->1 = 11, 1->1 = 0, 1->0 = 101, 0->3 = 31, 3->0 = 301. */
+
+function oneTrip(stops: SurgeSolution['routes'][number]['stops'], vehicle_id = 17): SurgeSolution {
+  return { status: 'OK', stats: { ...okStats, trips: 1 }, routes: [{ vehicle_id, distance: 0, duration: 0, trip_count: 1, stops }], unassigned: [] };
+}
+const violationTypes = (plan: ReturnType<typeof mapSolutionToPlan>): string[] =>
+  (plan.provenance.validation.violations as { type: string }[]).map((v) => v.type).sort();
+
+// ORD-1 and ORD-2 delivered together at location 1: one 10-minute unloading.
+const dropRequest = (group = 5) =>
+  buildRequest({ taskOver: { 1: { service_group: group }, 2: { location_id: 1, service_group: group } } });
+const dropStops = [
+  { request_id: 101, task_id: 1, type: 'delivery', trip_index: 0, arrival: 1011, service_start: 1011, departure: 1011 },
+  { request_id: 102, task_id: 2, type: 'delivery', trip_index: 0, arrival: 1011, service_start: 1011, departure: 1611 },
+];
+
+test('shared drop: one unloading after the last member is valid and shown once', () => {
+  const plan = mapSolutionToPlan(mkInputs(dropRequest(), oneTrip(dropStops)));
+  assert.deepEqual(violationTypes(plan), []);
+  assert.equal(plan.provenance.validation.valid, true);
+  const t = plan.vehicles[0]!.trips[0]!;
+  assert.deepEqual(t.stops.map((s) => s.serviceMin), [0, 10]);
+  assert.deepEqual(t.stops.map((s) => s.sharedDrop), [true, true]);
+  assert.equal(t.endSec, 1611 + 101);
+});
+
+test('shared drop: charging once without a group, or per row with one, is a timing violation', () => {
+  assert.deepEqual(violationTypes(mapSolutionToPlan(mkInputs(dropRequest(0), oneTrip(dropStops)))), ['TIMING', 'TIMING']);
+  const perRow = [
+    { request_id: 101, task_id: 1, type: 'delivery', trip_index: 0, arrival: 1011, service_start: 1011, departure: 1611 },
+    { request_id: 102, task_id: 2, type: 'delivery', trip_index: 0, arrival: 1611, service_start: 1611, departure: 2211 },
+  ];
+  const plan = mapSolutionToPlan(mkInputs(dropRequest(), oneTrip(perRow)));
+  assert.ok(violationTypes(plan).includes('TIMING'));
+  assert.equal(plan.provenance.validation.valid, false);
+});
+
+test('shared drop: a stop of another address between members ends the drop', () => {
+  const request = buildRequest({ taskOver: { 1: { service_group: 5 }, 2: { location_id: 1, service_group: 5 } } });
+  // 1 (loc1) -> 3 (loc3) -> 2 (loc1): both members pay.  1->3 = 131, 3->1 = 311
+  const stops = [
+    { request_id: 101, task_id: 1, type: 'delivery', trip_index: 0, arrival: 1011, service_start: 1011, departure: 1611 },
+    { request_id: 103, task_id: 3, type: 'delivery', trip_index: 0, arrival: 1742, service_start: 1742, departure: 2342 },
+    { request_id: 102, task_id: 2, type: 'delivery', trip_index: 0, arrival: 2653, service_start: 2653, departure: 3253 },
+  ];
+  const plan = mapSolutionToPlan(mkInputs(request, oneTrip(stops)));
+  assert.deepEqual(violationTypes(plan), []);
+  assert.deepEqual(plan.vehicles[0]!.trips[0]!.stops.map((s) => s.serviceMin), [10, 10, 10]);
+});
+
+test('shared drop: a reload ends the drop', () => {
+  const request = dropRequest();
+  const stops = [
+    { request_id: 101, task_id: 1, type: 'delivery', trip_index: 0, arrival: 1011, service_start: 1011, departure: 1611 },
+    { request_id: 102, task_id: 2, type: 'delivery', trip_index: 1, arrival: 2000, service_start: 2000, departure: 2600 },
+  ];
+  const plan = mapSolutionToPlan(mkInputs(request, oneTrip(stops)));
+  assert.deepEqual(violationTypes(plan), []);
+  // Claiming the drop across the reload (no second unloading) is caught.
+  const cheat = [stops[0]!, { ...stops[1]!, departure: 2000 }];
+  assert.deepEqual(violationTypes(mapSolutionToPlan(mkInputs(request, oneTrip(cheat)))), ['TIMING']);
+});
+
+test('timing replay catches a doctored arrival', () => {
+  const doctored = [dropStops[0]!, { ...dropStops[1]!, arrival: 1000 }];
+  assert.deepEqual(violationTypes(mapSolutionToPlan(mkInputs(dropRequest(), oneTrip(doctored)))), ['TIMING']);
+});
+
+test('duty limits: shift end, max duration and reload are checked', () => {
+  const tight = dropRequest();
+  tight.vehicles[0]!.shift_late = 1700;   // returns at 1712
+  tight.vehicles[0]!.max_duration = 600;  // day lasts 1712 - 1000 = 712
+  assert.deepEqual(violationTypes(mapSolutionToPlan(mkInputs(tight, oneTrip(dropStops)))), ['DURATION', 'SHIFT']);
+  const early = dropRequest();
+  early.vehicles[0]!.shift_early = 1500;  // leaves at 1000
+  assert.deepEqual(violationTypes(mapSolutionToPlan(mkInputs(early, oneTrip(dropStops)))), ['SHIFT']);
+  const reload = buildRequest();
+  reload.vehicles[0]!.trip_reload_seconds = 1800;
+  // trip 0 returns at 1011 + 600 + 101 = 1712; trip 1 leaves 3969 - 31... too early at 2000 - 31
+  const two = [
+    { request_id: 101, task_id: 1, type: 'delivery', trip_index: 0, arrival: 1011, service_start: 1011, departure: 1611 },
+    { request_id: 103, task_id: 3, type: 'delivery', trip_index: 1, arrival: 2000, service_start: 2000, departure: 2600 },
+  ];
+  assert.deepEqual(violationTypes(mapSolutionToPlan(mkInputs(reload, oneTrip(two)))), ['RELOAD']);
+});
+
+test('disjunct receiving windows: served in a later window, or missed', () => {
+  const request = buildRequest({ taskOver: { 1: { tw_early: 0, tw_late: 2000, time_windows: [{ early: 0, late: 500 }, { early: 1000, late: 2000 }] } } });
+  // Arrives at 711 between the windows, waits for 1000.
+  const ok = [{ request_id: 101, task_id: 1, type: 'delivery', trip_index: 0, arrival: 711, service_start: 1000, departure: 1600 }];
+  const plan = mapSolutionToPlan(mkInputs(request, oneTrip(ok)));
+  assert.deepEqual(violationTypes(plan), []);
+  assert.equal(plan.vehicles[0]!.trips[0]!.stops[0]!.twEndSec, 2000);
+  assert.deepEqual(plan.vehicles[0]!.trips[0]!.stops[0]!.timeWindows, [{ early: 0, late: 500 }, { early: 1000, late: 2000 }]);
+  const missed = [{ request_id: 101, task_id: 1, type: 'delivery', trip_index: 0, arrival: 2011, service_start: 2011, departure: 2611 }];
+  assert.deepEqual(violationTypes(mapSolutionToPlan(mkInputs(request, oneTrip(missed)))), ['HARD_TW']);
+});
+
+test('flexible departure: leaving after the shift start is valid and duty counts from the actual departure', () => {
+  const request = dropRequest();
+  request.vehicles[0]!.shift_early = 0;
+  request.vehicles[0]!.max_duration = 800;   // 1000 -> 1712 is 712 s; from shift start it would be 1712
+  request.vehicles[0]!.flexible_departure = true;
+  assert.deepEqual(violationTypes(mapSolutionToPlan(mkInputs(request, oneTrip(dropStops)))), []);
+  request.vehicles[0]!.max_duration = 700;   // 712 > 700
+  assert.deepEqual(violationTypes(mapSolutionToPlan(mkInputs(request, oneTrip(dropStops)))), ['DURATION']);
 });
